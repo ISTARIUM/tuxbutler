@@ -1,0 +1,266 @@
+# tuxbutler — Specification v0.1 (draft)
+
+Status: draft for review, 2026-12-08. Open questions are collected in §13.
+
+## 1. Purpose
+
+tuxbutler lets people without Linux knowledge run Linux as their main desktop. An AI agent
+acts as the system administrator: it installs software, changes system settings, fixes
+problems and keeps the machine maintained, on request ("install X", "the printer doesn't
+work") and in the background.
+
+The defining constraint: **the agent administers the system but never sees the user's data.**
+
+### Goals
+1. Admin tasks by chat, in plain language.
+2. No access for the agent to user data (homes, mounted data partitions, user sessions).
+3. Every change is reversible (snapshot before each change) and logged where the agent
+   cannot alter the log.
+4. Works without internet and without any external service for the essentials: local chat,
+   status, rollback.
+5. One-command install, uninstall leaves the system as before.
+
+### Non-goals (v1)
+1. Servers, multi-seat or fleet management.
+2. Disk encryption setup (LUKS/fscrypt); planned for a later version.
+3. Protection against a compromised distribution repository or a malicious root user.
+4. Desktop GUI; v1 is CLI plus desktop notifications.
+
+## 2. Terms
+
+| Term | Meaning |
+|---|---|
+| owner | The human user(s) of the machine. Owns the data. |
+| agent | The AI process (v1: Claude Code), runs as system user `tuxbutler`. |
+| broker | Root daemon `tuxbutler-brokerd`; the only way the agent changes the system. |
+| action | One whitelisted broker operation with typed arguments (§5). |
+| rescue | Built-in commands that work without the agent and without network (§9). |
+
+## 3. Threat model
+
+Protects against:
+1. **Agent mistakes**: wrong command, overly broad cleanup, broken config.
+2. **Prompt injection**: hostile text from web pages, package descriptions, logs or error
+   messages that tries to steer the agent.
+3. **Agent overreach**: the agent trying to read user data "to help".
+4. **Lock-out**: AI provider, network or chat service down.
+
+Does not protect against: a compromised distro repository, kernel exploits, a malicious
+owner, physical access. An action that installs packages runs maintainer scripts as root;
+trust in the configured repositories is a stated assumption.
+
+Design rule: **full root and "no data access" are mutually exclusive.** The agent
+therefore never gets root, sudo, or a root shell. All privilege lives in the broker, and the
+broker only executes fixed argv templates, never a shell string.
+
+## 4. Architecture
+
+```
+ owner (desktop session)                    system
+ ┌──────────────────────┐     chat.sock     ┌─────────────────────────┐
+ │ tuxbutler CLI        │──────────────────▶│ tuxbutler-agentd        │
+ │ tuxbutler-notify     │◀──────────────────│ user tuxbutler          │
+ └──────────┬───────────┘                   │ Claude Code + MCP tools │
+            │ approve.sock                  └───────────┬─────────────┘
+            ▼                                           │ broker.sock
+ ┌──────────────────────────────────────────────────────▼─────────────┐
+ │ tuxbutler-brokerd (root): whitelist → snapshot → exec argv → audit │
+ └────────────────────────────────────────────────────────────────────┘
+ optional: tuxbutler-matrix (bridge, user tuxbutler) ── chat.sock
+```
+
+### 4.1 Users and groups
+1. `tuxbutler`: system user, home `/var/lib/tuxbutler`, no password, no sudo, no login shell
+   for interactive use. Runs the agent and the optional Matrix bridge.
+2. Group `tuxbutler-users`: humans allowed to chat with the agent and approve actions.
+   The installer adds the installing user.
+3. The agent user is in **no** owner group; owner homes are set to mode `0700`.
+
+### 4.2 Processes (systemd units)
+1. `tuxbutler-brokerd.service`: root, hardened (`ProtectHome=yes`, `PrivateTmp=yes`,
+   `NoNewPrivileges` where possible). Owns `broker.sock` and `approve.sock`.
+2. `tuxbutler-agentd.service`: user `tuxbutler`. Owns `chat.sock`, spawns Claude Code
+   per conversation turn, exposes broker actions as MCP tools.
+3. `tuxbutler-maintenance.timer`: daily check (§8).
+4. `tuxbutler-notify` (owner session, systemd user unit or autostart): shows desktop
+   notifications and approval prompts.
+5. `tuxbutler-matrix.service` (optional, off by default).
+
+### 4.3 Sockets (all under `/run/tuxbutler/`)
+| Socket | Server | Allowed peers (checked via `SO_PEERCRED`) |
+|---|---|---|
+| `broker.sock` | brokerd | uid `tuxbutler`, root |
+| `approve.sock` | brokerd | members of `tuxbutler-users`, root |
+| `chat.sock` | agentd | members of `tuxbutler-users` |
+
+**Approvals bypass the agent.** The agent can request a confirm-tier action, but only a
+human connecting directly to the broker can approve it. The agent cannot fake an approval.
+
+Protocol on all sockets: newline-delimited JSON, one request with `id`, `type`, payload;
+responses and streamed events carry the same `id`. Versioned via a `hello` message.
+
+## 5. Broker actions
+
+### 5.1 Tiers
+| Tier | Behaviour |
+|---|---|
+| `read` | Executes immediately, logged, no snapshot. |
+| `change` | Snapshot, execute, log. |
+| `confirm` | Broker parks the request, owner must approve (CLI or notification), then as `change`. Expires after 15 min. |
+| `never` | Not implemented. Not in the whitelist. |
+
+### 5.2 Whitelist v1
+Arguments are validated against strict patterns (package names, unit names, printer URIs).
+Paths into `/home`, `/root`, `/media`, `/mnt`, `/run/media`, `/run/user` are rejected.
+
+| Area | Action | Tier |
+|---|---|---|
+| Packages | `pkg.search`, `pkg.info`, `pkg.list_installed`, `pkg.updates` | read |
+| | `pkg.install`, `pkg.remove` (apt from configured repos, flatpak from Flathub, snap) | change |
+| | `pkg.upgrade_all` | change |
+| | `pkg.add_repo` (PPA, third-party apt repo) | confirm |
+| | `pkg.purge`, `pkg.autoremove` | confirm |
+| Services | `svc.status`, `svc.list_failed` | read |
+| | `svc.start/stop/restart/enable/disable` | change |
+| | same on protected units (brokerd, agentd, apparmor, auditd, snapper, display manager, network manager) | never / confirm for restart of DM and NM |
+| Logs | `log.system` (journal, system units only, owner UIDs filtered out) | read |
+| Hardware | `hw.info` (lspci, lsusb, lsblk without mountpoints of data partitions), `hw.drivers_list` | read |
+| | `hw.driver_install` (ubuntu-drivers), `fw.update` (fwupd) | confirm |
+| Network | `net.status`, `net.wifi_scan` | read |
+| | `net.wifi_connect`, `net.dns_set`, `net.vpn_import` | change |
+| Printing | `print.list`, `print.add`, `print.remove`, `print.set_default` (CUPS) | change |
+| Settings | `sys.timezone`, `sys.locale`, `sys.keyboard`, `sys.hostname` | change |
+| Disk | `disk.usage` (df, system mounts only), `disk.clean_caches` (apt/journal) | read / change |
+| Snapshots | `snap.list`, `snap.create` | read / change |
+| | `snap.rollback` | confirm |
+| Power | `power.reboot` | confirm |
+
+Explicitly `never` in v1: arbitrary command execution, file read/write outside fixed config
+targets, user management, sudoers, AppArmor/audit config, bootloader edits, `.deb`/script
+download from URLs, anything with a shell string.
+
+### 5.3 Execution
+1. Validate action + args (schema per action).
+2. Tier `confirm`: park, notify approvers, wait.
+3. Tier `change`/`confirm`: pre-snapshot with description `tuxbutler: <action> <id>`.
+4. Exec fixed argv with sanitized env, timeout, captured output (truncated, scrubbed).
+5. Write audit record, return result to agent.
+
+## 6. Data isolation (defence in depth)
+1. **Unix permissions**: owner homes `0700`; agent in no owner group.
+2. **systemd**: agentd runs with `ProtectHome=yes`, `InaccessiblePaths=/media /mnt /run/media`,
+   `ProtectProc=invisible`, `PrivateTmp=yes`. The agent cannot see owner processes or files.
+3. **AppArmor** profile for the agent process tree (Claude Code, its child shells and
+   tools): deny `/home/**`, `/root/**`, `/media/**`, `/mnt/**`, `/run/user/**`, other users'
+   `/proc/*/environ|cmdline`, owner D-Bus session buses.
+4. **Broker filters**: path arguments into data locations rejected; system journal queries
+   exclude owner UIDs; output scrubbed of owner home paths.
+5. **Dual boot**: Windows/NTFS and other data partitions count as user data and are
+   never mounted for or exposed to the agent.
+
+The agent keeps an unprivileged shell inside this sandbox for read-only diagnosis
+(`/etc`, `lspci`, `systemctl status`). That shell can neither escalate nor read data.
+
+### 6.1 Diagnosing user apps
+Problems in per-user app config (`~/.config/...`) are outside the agent's reach by design.
+v1: the agent tells the owner what to check, or asks the owner to run
+`tuxbutler share <path>`, which copies a single file into the agent's inbox after explicit
+confirmation. Nothing is pulled automatically.
+
+## 7. Snapshots and rollback
+1. **Btrfs root** (preferred): snapper config for `/`, `@home` excluded, pre-snapshot
+   per change, grub-btrfs boot entries so a broken system can boot an older snapshot.
+2. **ext4 root** (fallback): Timeshift in rsync mode for system files, home excluded. Slower,
+   no boot-menu rollback. Installer reports the reduced safety net.
+3. Retention: last 20 tuxbutler snapshots plus weekly for 4 weeks (configurable).
+4. Rollback is always available via rescue (§9), independent of the agent.
+
+## 8. Maintenance
+Daily timer, read-only by default:
+1. Pending updates (security updates themselves stay with `unattended-upgrades`).
+2. Failed units, disk space, SMART status, snapshot space.
+3. Agent summarises; owner gets a notification **only** if something needs attention.
+
+## 9. Rescue mode (no AI, no network)
+`tuxbutler rescue <cmd>` (needs the owner's sudo password), talks directly to the broker or,
+if the broker is down, executes the equivalent itself:
+1. `status`: services, last actions, snapshots, disk.
+2. `log [n]`: last n audit records.
+3. `rollback [snapshot]`: list and restore.
+4. `pause` / `resume`: stop the agent completely.
+5. `uninstall`.
+
+## 10. Audit
+1. Broker writes `/var/log/tuxbutler/audit.jsonl`: time, request id, action, args, tier,
+   approver, snapshot id, exit code, duration. Root-owned, append-only (`chattr +a`),
+   readable by `tuxbutler-users` via CLI.
+2. `auditd` rules record `execve` of uid `tuxbutler` and writes to tuxbutler config, as an
+   independent second record.
+3. Chat transcripts stay in the agent home; owner can view and delete them via CLI.
+
+## 11. Agent runtime
+1. v1: Claude Code, logged in with the owner's Claude subscription (device login during
+   install). Runs headless per turn with session resume; model choice configurable.
+2. Tools: MCP server `tuxbutler-mcp` maps broker actions 1:1 to tools. Built-in file-edit
+   tools disabled; shell allowed inside the sandbox (§6).
+3. System prompt: role, the whitelist, "never ask the user for passwords", "explain in
+   plain language", "propose, then act".
+4. Provider abstraction from day one (`agent.backend` in config) so API keys, other
+   providers and a local model can follow without touching the broker.
+
+## 12. Installer
+```
+curl -fsSL https://gitlab.com/mymuc/tuxbutler/-/raw/main/install.sh -o install.sh
+less install.sh   # optional
+sudo sh install.sh
+```
+1. Preflight: distro/version, AppArmor active, systemd, root filesystem type, free space.
+   Abort with a clear message on unsupported systems. Nothing is changed before preflight passes.
+2. Install dependencies (auditd, apparmor-utils, snapper + grub-btrfs or timeshift).
+3. Create user/groups, set owner home to `0700`, install files, units, AppArmor profile,
+   audit rules, polkit/permissions.
+4. Baseline snapshot "before tuxbutler".
+5. Start services, run self-test (§14 tests 1–4).
+6. Questions only at the end: Claude login (device code), optional Matrix bridge.
+7. Idempotent: rerun = repair/update. `uninstall` removes everything except snapshots and audit log.
+
+Release artefacts are versioned tarballs with SHA-256 sums; `install.sh` verifies them.
+
+## 13. Open questions
+1. **Distribution and filesystem** of the first test machine (dual boot): decides
+   Btrfs vs. ext4 path for M4.
+2. Distros v1: Ubuntu 24.04 LTS (+ flavours) first; Fedora as second target?
+3. Implementation language: proposal **Python 3 (stdlib only)** for broker and CLI
+   (present on every target, easy to audit) vs. Go (single static binary).
+4. Licence: free licence, to be decided (candidates: GPL-3.0, Apache-2.0, MIT).
+5. Matrix approvals: allow approving confirm-tier actions from Matrix, or local only?
+6. Snap: support as package source or Flatpak only?
+
+## 14. Acceptance tests
+Security (automated, run by the installer self-test and CI):
+1. As `tuxbutler`: reading a file in the owner home fails (permissions, systemd, AppArmor
+   each tested on its own).
+2. An action outside the whitelist and a shell-string argument are rejected and logged.
+3. A confirm-tier action without approval does not execute; an approval sent by the agent
+   user is rejected.
+4. The agent cannot write or truncate the audit log.
+5. Rollback after a `pkg.install` restores the previous state.
+
+Everyday (manual, on the test machine):
+6. Install and run: browser, Element, Bitwarden, Outlook (web app/PWA).
+7. Add a printer by chat.
+8. Network unplugged: rescue `status`, `log`, `rollback` work.
+
+## 15. Milestones
+1. **M1 Isolation + broker** without AI: users, sockets, whitelist, audit, tests 1–4.
+2. **M2 Agent**: agentd, MCP tools, CLI chat, approvals, notifications.
+3. **M3 Safety net + installer**: snapshots, rescue, install/uninstall, test 5.
+4. **M4 First real machine**: dual-boot test install, tests 6–8.
+5. **M5 Extras**: maintenance timer, Matrix bridge, first public release.
+
+## 16. Repository hygiene
+1. Public from the first commit: no hostnames, internal paths, secrets, personal or
+   customer data in code, docs or history.
+2. `.gitignore` covers local-only files; secrets never in the repo.
+3. Before release: `LICENSE`, `README.md`, `SECURITY.md` (disclosure contact),
+   `CONTRIBUTING.md`, CI (shellcheck, linters, tests 1–5 in a VM).
