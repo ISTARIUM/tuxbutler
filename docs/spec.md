@@ -258,11 +258,14 @@ Decided (2026-12-08):
 6. Approvals: **local only** (§4.3). Matrix is chat, never an approval channel.
 7. App sources: Flathub first, Snap Store only as fallback, existing snaps kept updated (§5.2).
 
+8. Contact: no mail address in the repo. README and `LICENSE` link to the ISTARIUM website
+   (`https://istarium.eu`), which carries contact details and the legal notice; the commit
+   address `noreply@istarium.com` is not a mailbox.
+
 Open:
-8. Contributions: to keep commercial licensing possible, external contributions need a
+9. Contributions: to keep commercial licensing possible, external contributions need a
    contributor licence agreement (CLA) or DCO plus licence grant. Decide before accepting
    the first outside merge request.
-9. Contact address for commercial licence requests (README, `SECURITY.md`).
 
 ## 14. Acceptance tests
 Security (automated, run by the installer self-test and CI):
