@@ -1,0 +1,4 @@
+.matrix-room
+.env
+*.local
+__pycache__/
