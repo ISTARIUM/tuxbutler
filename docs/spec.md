@@ -1,6 +1,6 @@
 # tuxbutler — Specification v0.1 (draft)
 
-Status: draft for review, 2026-12-08. Open questions are collected in §13.
+Status: draft for review, 2026-12-08 (rev. 2: platform, dual boot, language decided). Open questions in §13.
 
 ## 1. Purpose
 
@@ -25,6 +25,8 @@ The defining constraint: **the agent administers the system but never sees the u
 2. Disk encryption setup (LUKS/fscrypt); planned for a later version.
 3. Protection against a compromised distribution repository or a malicious root user.
 4. Desktop GUI; v1 is CLI plus desktop notifications.
+5. Partitioning or setting up dual boot. tuxbutler installs onto an existing system and
+   never changes the partition table, partitions, filesystems or other operating systems.
 
 ## 2. Terms
 
@@ -156,7 +158,11 @@ download from URLs, anything with a shell string.
 4. **Broker filters**: path arguments into data locations rejected; system journal queries
    exclude owner UIDs; output scrubbed of owner home paths.
 5. **Dual boot**: Windows/NTFS and other data partitions count as user data and are
-   never mounted for or exposed to the agent.
+   never mounted for or exposed to the agent. A BitLocker volume is unreadable without its
+   key anyway; the real risk is damage, not reading. Therefore no action touches partitions,
+   the partition table, the Windows boot manager, EFI entries of other systems, TPM or
+   Secure Boot state (all `never`). Any of these can trigger BitLocker recovery or break
+   the Windows boot.
 
 The agent keeps an unprivileged shell inside this sandbox for read-only diagnosis
 (`/etc`, `lspci`, `systemctl status`). That shell can neither escalate nor read data.
@@ -168,6 +174,8 @@ v1: the agent tells the owner what to check, or asks the owner to run
 confirmation. Nothing is pulled automatically.
 
 ## 7. Snapshots and rollback
+The installer detects the root filesystem and picks the path; it never converts it.
+
 1. **Btrfs root** (preferred): snapper config for `/`, `@home` excluded, pre-snapshot
    per change, grub-btrfs boot entries so a broken system can boot an older snapshot.
 2. **ext4 root** (fallback): Timeshift in rsync mode for system files, home excluded. Slower,
@@ -214,8 +222,10 @@ curl -fsSL https://gitlab.com/mymuc/tuxbutler/-/raw/main/install.sh -o install.s
 less install.sh   # optional
 sudo sh install.sh
 ```
-1. Preflight: distro/version, AppArmor active, systemd, root filesystem type, free space.
+1. Preflight: distro/version, AppArmor active, systemd, root filesystem type, free space,
+   other operating systems / BitLocker volumes (detected read-only, reported, never touched).
    Abort with a clear message on unsupported systems. Nothing is changed before preflight passes.
+   The installer never partitions, formats, resizes or converts anything.
 2. Install dependencies (auditd, apparmor-utils, snapper + grub-btrfs or timeshift).
 3. Create user/groups, set owner home to `0700`, install files, units, AppArmor profile,
    audit rules, polkit/permissions.
@@ -226,15 +236,21 @@ sudo sh install.sh
 
 Release artefacts are versioned tarballs with SHA-256 sums; `install.sh` verifies them.
 
-## 13. Open questions
-1. **Distribution and filesystem** of the first test machine (dual boot): decides
-   Btrfs vs. ext4 path for M4.
-2. Distros v1: Ubuntu 24.04 LTS (+ flavours) first; Fedora as second target?
-3. Implementation language: proposal **Python 3 (stdlib only)** for broker and CLI
-   (present on every target, easy to audit) vs. Go (single static binary).
-4. Licence: free licence, to be decided (candidates: GPL-3.0, Apache-2.0, MIT).
-5. Matrix approvals: allow approving confirm-tier actions from Matrix, or local only?
-6. Snap: support as package source or Flatpak only?
+## 13. Decisions and open questions
+Decided (2026-12-08):
+1. Platform v1: **Ubuntu 24.04 LTS** only; 26.04 LTS as next target. No Fedora in v1.
+2. Filesystem: detected at install; first test machine is most likely ext4 (fallback path).
+3. Dual boot: install onto an existing dual-boot system (Windows with BitLocker), never
+   set one up, never touch partitions (§6, §12).
+4. Language: **Python 3** (stdlib only where possible) for broker, agentd and CLI.
+
+Open:
+5. Licence: goal is "free for everyone, commercial use needs a licence". No OSI open-source
+   licence allows that restriction; options: AGPL-3.0 + commercial dual licence (needs a CLA),
+   or a source-available licence (PolyForm Noncommercial, FSL/BSL).
+6. Matrix approvals: allow approving confirm-tier actions from Matrix, or local only?
+7. Snap: Ubuntu 24.04 ships Firefox and others as snaps, so snap updates are needed at least;
+   installing new apps from Snap Store too, or Flatpak/Flathub preferred?
 
 ## 14. Acceptance tests
 Security (automated, run by the installer self-test and CI):
