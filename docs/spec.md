@@ -1,6 +1,6 @@
 # tuxbutler — Specification v0.1 (draft)
 
-Status: draft for review, 2026-12-08 (rev. 2: platform, dual boot, language decided). Open questions in §13.
+Status: draft for review, 2026-12-08 (rev. 3: licence, approvals, app sources decided). Decisions in §13.
 
 ## 1. Purpose
 
@@ -97,6 +97,9 @@ broker only executes fixed argv templates, never a shell string.
 
 **Approvals bypass the agent.** The agent can request a confirm-tier action, but only a
 human connecting directly to the broker can approve it. The agent cannot fake an approval.
+**Approvals are local only**: `approve.sock` is the single approval path (CLI or desktop
+notification on the machine). The Matrix bridge has no approval function; a "yes" in Matrix
+is just chat text to the agent and never reaches the broker.
 
 Protocol on all sockets: newline-delimited JSON, one request with `id`, `type`, payload;
 responses and streamed events carry the same `id`. Versioned via a `hello` message.
@@ -119,7 +122,7 @@ Paths into `/home`, `/root`, `/media`, `/mnt`, `/run/media`, `/run/user` are rej
 |---|---|---|
 | Packages | `pkg.search`, `pkg.info`, `pkg.list_installed`, `pkg.updates` | read |
 | | `pkg.install`, `pkg.remove` (apt from configured repos, flatpak from Flathub, snap) | change |
-| | `pkg.upgrade_all` | change |
+| | `pkg.upgrade_all` (apt, flatpak, snap refresh) | change |
 | | `pkg.add_repo` (PPA, third-party apt repo) | confirm |
 | | `pkg.purge`, `pkg.autoremove` | confirm |
 | Services | `svc.status`, `svc.list_failed` | read |
@@ -136,6 +139,10 @@ Paths into `/home`, `/root`, `/media`, `/mnt`, `/run/media`, `/run/user` are rej
 | Snapshots | `snap.list`, `snap.create` | read / change |
 | | `snap.rollback` | confirm |
 | Power | `power.reboot` | confirm |
+
+App source order for new desktop apps: Flathub first, Snap Store only if the app is not on
+Flathub, apt for system tools and libraries. Existing snaps (Firefox, Thunderbird on 24.04)
+stay snaps and are kept updated; no automatic snap-to-flatpak migration.
 
 Explicitly `never` in v1: arbitrary command execution, file read/write outside fixed config
 targets, user management, sudoers, AppArmor/audit config, bootloader edits, `.deb`/script
@@ -226,12 +233,13 @@ sudo sh install.sh
    other operating systems / BitLocker volumes (detected read-only, reported, never touched).
    Abort with a clear message on unsupported systems. Nothing is changed before preflight passes.
    The installer never partitions, formats, resizes or converts anything.
-2. Install dependencies (auditd, apparmor-utils, snapper + grub-btrfs or timeshift).
+2. Install dependencies (auditd, apparmor-utils, flatpak + Flathub remote, snapper +
+   grub-btrfs or timeshift).
 3. Create user/groups, set owner home to `0700`, install files, units, AppArmor profile,
    audit rules, polkit/permissions.
 4. Baseline snapshot "before tuxbutler".
 5. Start services, run self-test (§14 tests 1–4).
-6. Questions only at the end: Claude login (device code), optional Matrix bridge.
+6. Questions only at the end: Claude login (device code), optional Matrix bridge (chat only).
 7. Idempotent: rerun = repair/update. `uninstall` removes everything except snapshots and audit log.
 
 Release artefacts are versioned tarballs with SHA-256 sums; `install.sh` verifies them.
@@ -243,14 +251,18 @@ Decided (2026-12-08):
 3. Dual boot: install onto an existing dual-boot system (Windows with BitLocker), never
    set one up, never touch partitions (§6, §12).
 4. Language: **Python 3** (stdlib only where possible) for broker, agentd and CLI.
+5. Licence: **PolyForm Noncommercial 1.0.0** (`LICENSE`). Free for personal, research,
+   educational, non-profit and public use; any commercial use, including commercial forks,
+   needs a separate licence from ISTARIUM. The project is therefore source-available, not
+   OSI open source; README and release notes say so.
+6. Approvals: **local only** (§4.3). Matrix is chat, never an approval channel.
+7. App sources: Flathub first, Snap Store only as fallback, existing snaps kept updated (§5.2).
 
 Open:
-5. Licence: goal is "free for everyone, commercial use needs a licence". No OSI open-source
-   licence allows that restriction; options: AGPL-3.0 + commercial dual licence (needs a CLA),
-   or a source-available licence (PolyForm Noncommercial, FSL/BSL).
-6. Matrix approvals: allow approving confirm-tier actions from Matrix, or local only?
-7. Snap: Ubuntu 24.04 ships Firefox and others as snaps, so snap updates are needed at least;
-   installing new apps from Snap Store too, or Flatpak/Flathub preferred?
+8. Contributions: to keep commercial licensing possible, external contributions need a
+   contributor licence agreement (CLA) or DCO plus licence grant. Decide before accepting
+   the first outside merge request.
+9. Contact address for commercial licence requests (README, `SECURITY.md`).
 
 ## 14. Acceptance tests
 Security (automated, run by the installer self-test and CI):
@@ -278,5 +290,6 @@ Everyday (manual, on the test machine):
 1. Public from the first commit: no hostnames, internal paths, secrets, personal or
    customer data in code, docs or history.
 2. `.gitignore` covers local-only files; secrets never in the repo.
-3. Before release: `LICENSE`, `README.md`, `SECURITY.md` (disclosure contact),
+3. Commits are authored as `ISTARIUM <noreply@istarium.com>` (repo-local git config).
+4. Before release: `README.md` (with licence note), `SECURITY.md` (disclosure contact),
    `CONTRIBUTING.md`, CI (shellcheck, linters, tests 1–5 in a VM).
