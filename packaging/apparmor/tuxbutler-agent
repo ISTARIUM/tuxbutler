@@ -1,0 +1,30 @@
+# tuxbutler agent: everything the agent process tree may do, minus user data (spec §6.3).
+# Attached by systemd (AppArmorProfile=); children inherit it (file exec = ix).
+
+abi <abi/4.0>,
+
+include <tunables/global>
+
+profile tuxbutler-agent flags=(attach_disconnected) {
+  include <abstractions/base>
+
+  file,
+  network,
+  unix,
+  dbus bus=system,
+  signal (send, receive) peer=tuxbutler-agent,
+  signal (receive) peer=unconfined,
+  # Reading another process's environ/cmdline/mem needs ptrace read access: own tree only.
+  ptrace (read, trace) peer=tuxbutler-agent,
+
+  # User data. Deny wins over the broad allow above.
+  deny /home/ r,
+  deny /home/** rwlkmx,
+  deny /root/ r,
+  deny /root/** rwlkmx,
+  deny /media/** rwlkmx,
+  deny /mnt/** rwlkmx,
+  deny /run/media/** rwlkmx,
+  deny /run/user/** rwlkmx,
+  deny dbus bus=session,
+}

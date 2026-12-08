@@ -1,0 +1,34 @@
+[Unit]
+Description=tuxbutler agent (no root, no access to user data)
+Documentation=https://gitlab.com/mymuc/tuxbutler
+After=tuxbutler-brokerd.service
+Wants=tuxbutler-brokerd.service
+
+[Service]
+Type=simple
+# M2: the agent daemon. The sandbox below is already in force and tested (spec §14 test 1).
+ExecStart=/usr/lib/tuxbutler/bin/tuxbutler-agentd
+Restart=on-failure
+User=tuxbutler
+Group=tuxbutler
+UMask=0077
+StateDirectory=tuxbutler
+StateDirectoryMode=0700
+# --- sandbox (spec §6.2); tests/security reads these lines ---
+ProtectHome=yes
+InaccessiblePaths=-/media -/mnt -/run/media
+ProtectProc=invisible
+ProcSubset=all
+PrivateTmp=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+# --- end sandbox ---
+AppArmorProfile=tuxbutler-agent
+
+[Install]
+WantedBy=multi-user.target

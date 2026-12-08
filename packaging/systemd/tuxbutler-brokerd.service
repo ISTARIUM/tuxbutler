@@ -1,0 +1,21 @@
+[Unit]
+Description=tuxbutler broker (whitelisted admin actions)
+Documentation=https://gitlab.com/mymuc/tuxbutler
+After=local-fs.target
+
+[Service]
+Type=simple
+ExecStart=/usr/lib/tuxbutler/bin/tuxbutler-brokerd
+Restart=on-failure
+UMask=0077
+RuntimeDirectory=tuxbutler
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+LogsDirectory=tuxbutler
+LogsDirectoryMode=0700
+# The broker runs package maintainer scripts as root; it still has no business in homes.
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

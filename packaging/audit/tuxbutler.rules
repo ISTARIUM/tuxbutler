@@ -1,0 +1,6 @@
+## tuxbutler: independent second record next to the broker log (spec §10.2)
+-a always,exit -F arch=b64 -S execve -F uid=tuxbutler -k tuxbutler-exec
+-a always,exit -F arch=b32 -S execve -F uid=tuxbutler -k tuxbutler-exec
+-w /etc/tuxbutler/ -p wa -k tuxbutler-config
+-w /usr/lib/tuxbutler/ -p wa -k tuxbutler-config
+-w /var/log/tuxbutler/ -p wa -k tuxbutler-audit

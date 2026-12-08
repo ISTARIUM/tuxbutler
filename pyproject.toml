@@ -1,0 +1,23 @@
+[project]
+name = "tuxbutler"
+dynamic = ["version"]
+description = "Linux admin agent without access to user data"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.12"
+dependencies = []
+
+[project.scripts]
+tuxbutler = "tuxbutler.cli:main"
+tuxbutler-brokerd = "tuxbutler.brokerd:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.dynamic]
+version = { attr = "tuxbutler.__version__" }
+
+[tool.pytest.ini_options]
+testpaths = ["tests/unit"]
+pythonpath = ["src", "tests/unit"]

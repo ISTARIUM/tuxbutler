@@ -1,6 +1,6 @@
 # tuxbutler — Specification v0.1 (draft)
 
-Status: draft for review, 2026-12-08 (rev. 3: licence, approvals, app sources decided). Decisions in §13.
+Status: draft for review, 2026-12-08 (rev. 4: M1 implemented, see §15). Decisions in §13.
 
 ## 1. Purpose
 
@@ -130,7 +130,8 @@ Paths into `/home`, `/root`, `/media`, `/mnt`, `/run/media`, `/run/user` are rej
 | | same on protected units (brokerd, agentd, apparmor, auditd, snapper, display manager, network manager) | never / confirm for restart of DM and NM |
 | Logs | `log.system` (journal, system units only, owner UIDs filtered out) | read |
 | Hardware | `hw.info` (lspci, lsusb, lsblk without mountpoints of data partitions), `hw.drivers_list` | read |
-| | `hw.driver_install` (ubuntu-drivers), `fw.update` (fwupd) | confirm |
+| | `hw.driver_install` (ubuntu-drivers) | confirm |
+| | `fw.update` (fwupd): not in v1 until open question 10 is settled | never |
 | Network | `net.status`, `net.wifi_scan` | read |
 | | `net.wifi_connect`, `net.dns_set`, `net.vpn_import` | change |
 | Printing | `print.list`, `print.add`, `print.remove`, `print.set_default` (CUPS) | change |
@@ -139,6 +140,10 @@ Paths into `/home`, `/root`, `/media`, `/mnt`, `/run/media`, `/run/user` are rej
 | Snapshots | `snap.list`, `snap.create` | read / change |
 | | `snap.rollback` | confirm |
 | Power | `power.reboot` | confirm |
+
+Service protection is checked against every systemd alias of the requested unit, so an alias
+(`gdm3` for `display-manager`) cannot bypass it. Snaps with classic confinement are not
+installed in v1 (no sandbox); `pkg.install` passes no `--classic`.
 
 App source order for new desktop apps: Flathub first, Snap Store only if the app is not on
 Flathub, apt for system tools and libraries. Existing snaps (Firefox, Thunderbird on 24.04)
@@ -153,7 +158,10 @@ download from URLs, anything with a shell string.
 2. Tier `confirm`: park, notify approvers, wait.
 3. Tier `change`/`confirm`: pre-snapshot with description `tuxbutler: <action> <id>`.
 4. Exec fixed argv with sanitized env, timeout, captured output (truncated, scrubbed).
-5. Write audit record, return result to agent.
+   Read actions run every step (one missing source is skipped); change actions stop at the
+   first failure. Change actions are serialised.
+5. Write audit record, return result to agent. Change/confirm actions get a `running` record
+   before exec and a result record after, so a reboot or crash mid-action stays visible.
 
 ## 6. Data isolation (defence in depth)
 1. **Unix permissions**: owner homes `0700`; agent in no owner group.
@@ -266,6 +274,9 @@ Open:
 9. Contributions: to keep commercial licensing possible, external contributions need a
    contributor licence agreement (CLA) or DCO plus licence grant. Decide before accepting
    the first outside merge request.
+10. Firmware updates on dual boot: a UEFI/system firmware update changes TPM measurements and
+    can trigger BitLocker recovery. Options: device firmware only (no system firmware), or
+    confirm-tier with an explicit BitLocker warning. Until decided, `fw.update` is `never`.
 
 ## 14. Acceptance tests
 Security (automated, run by the installer self-test and CI):
@@ -284,6 +295,8 @@ Everyday (manual, on the test machine):
 
 ## 15. Milestones
 1. **M1 Isolation + broker** without AI: users, sockets, whitelist, audit, tests 1–4.
+   Code and unit tests done 2026-12-08; root security tests (`tests/security`) need a run on
+   a disposable Ubuntu 24.04 VM (`dev/vm-setup.sh`). Snapshot hook is a stub until M3.
 2. **M2 Agent**: agentd, MCP tools, CLI chat, approvals, notifications.
 3. **M3 Safety net + installer**: snapshots, rescue, install/uninstall, test 5.
 4. **M4 First real machine**: dual-boot test install, tests 6–8.

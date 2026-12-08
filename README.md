@@ -3,7 +3,8 @@
 An AI agent that administers a Linux desktop for people without Linux knowledge
 (installs, settings, maintenance) without access to their personal data.
 
-**Status:** design phase, no runnable code yet. Specification: [`docs/spec.md`](docs/spec.md).
+**Status:** early development. Broker and isolation (milestone 1) are in place, the AI agent
+follows. Not ready for use. Specification: [`docs/spec.md`](docs/spec.md).
 
 ## How it works
 
