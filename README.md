@@ -3,8 +3,9 @@
 An AI agent that administers a Linux desktop for people without Linux knowledge
 (installs, settings, maintenance) without access to their personal data.
 
-**Status:** early development. Broker and isolation (milestone 1) are in place, the AI agent
-follows. Not ready for use. Specification: [`docs/spec.md`](docs/spec.md).
+> **Alpha (0.1.0a1).** Broker and isolation (milestone 1) are in place, the AI agent follows.
+> Not ready for everyday use; only install it on a machine you can afford to reset.
+> Specification: [`docs/spec.md`](docs/spec.md).
 
 ## How it works
 
@@ -18,6 +19,20 @@ follows. Not ready for use. Specification: [`docs/spec.md`](docs/spec.md).
 
 Ubuntu 24.04 LTS (26.04 LTS planned). Sets up on an existing system, including dual boot
 with Windows; partitions are never changed.
+
+## Trying the alpha
+
+Ubuntu 24.04 only, needs root. The script shows what it will change and asks before it starts;
+`dev/uninstall.sh` undoes everything.
+
+```sh
+rm -rf ~/tuxbutler-test && mkdir ~/tuxbutler-test \
+  && curl -fsSL https://gitlab.com/mymuc/tuxbutler/-/archive/main/tuxbutler-main.tar.gz \
+   | tar xz -C ~/tuxbutler-test --strip-components=1 \
+  && sudo bash ~/tuxbutler-test/dev/laptop-test.sh
+```
+
+Undo: `sudo sh ~/tuxbutler-test/dev/uninstall.sh`
 
 ## Licence
 
