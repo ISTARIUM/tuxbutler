@@ -17,6 +17,8 @@ StateDirectoryMode=0700
 # --- sandbox (spec §6.2); tests/security reads these lines ---
 ProtectHome=yes
 InaccessiblePaths=-/media -/mnt -/run/media
+# No system bus: it would list the owner's processes and bypass the broker.
+InaccessiblePaths=-/run/dbus/system_bus_socket
 ProtectProc=invisible
 ProcSubset=all
 PrivateTmp=yes

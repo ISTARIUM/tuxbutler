@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import grp
 import os
 import signal
@@ -11,12 +12,15 @@ import sys
 
 from .audit import AuditLog
 from .broker import Broker
+from .settings import Settings
 from .peer import AGENT_USER, APPROVER_GROUP, Peer, Policy, peer_of
 from .protocol import MAX_LINE, PROTOCOL_VERSION, ProtocolError, decode, encode
 from .validate import IntRange, ValidationError
 
 RUNDIR = "/run/tuxbutler"
-AUDIT_PATH = "/var/log/tuxbutler/audit.jsonl"
+AUDIT_DIR = "/var/log/tuxbutler"
+SETTINGS_PATH = "/var/lib/tuxbutler-broker/settings.json"
+PURGE_INTERVAL = 3600
 BROKER, APPROVE = "broker", "approve"
 _TAIL = IntRange("n", 1, 500)
 
@@ -40,6 +44,10 @@ async def dispatch(broker: Broker, kind: str, peer: Peer, msg: dict, emit) -> di
             except ValidationError as e:
                 return {"type": "error", "error": str(e)}
             return {"type": "result", "status": "ok", "records": broker.audit.tail(n)}
+        if t == "retention":
+            return {"type": "result", "status": "ok", "days": broker.settings.retention_days}
+        if t == "retention_set":
+            return {"type": "result", **broker.owner_set_retention(peer, msg.get("days"))}
     return {"type": "error", "error": f"unknown request type: {t}"}
 
 
@@ -78,7 +86,13 @@ def make_handler(broker: Broker, kind: str):
                 async def run(msg=msg):
                     async def emit(ev):
                         await send({"id": msg["id"], **ev})
-                    await send({"id": msg["id"], **await dispatch(broker, kind, peer, msg, emit)})
+                    try:
+                        reply = await dispatch(broker, kind, peer, msg, emit)
+                    except Exception as e:  # the client must never wait forever
+                        print(f"brokerd: {msg.get('type')}: {e!r}", file=sys.stderr)
+                        reply = {"type": "error", "error": "internal error"}
+                    with contextlib.suppress(ConnectionError, BrokenPipeError):
+                        await send({"id": msg["id"], **reply})
 
                 task = asyncio.create_task(run())
                 tasks.add(task)
@@ -116,26 +130,44 @@ async def start_servers(broker: Broker, rundir: str, agent_gid: int | None = Non
 
 async def _amain(args) -> int:
     policy = Policy.from_system()
-    audit = AuditLog(args.audit)
-    audit.prepare()
-    broker = Broker(audit, policy)
+    os.makedirs(args.audit, mode=0o700, exist_ok=True)
+    os.makedirs(os.path.dirname(args.settings), mode=0o700, exist_ok=True)
+    broker = Broker(AuditLog(args.audit), policy, settings=Settings(args.settings))
     agent_gid = grp.getgrnam(AGENT_USER).gr_gid
     servers = await start_servers(broker, args.rundir, agent_gid, policy.approver_gid)
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGTERM, signal.SIGINT):
         loop.add_signal_handler(sig, stop.set)
+    purger = asyncio.create_task(_purge_loop(broker))
     print(f"tuxbutler-brokerd listening in {args.rundir}", file=sys.stderr)
     await stop.wait()
     for srv in servers:
         srv.close()
+    purger.cancel()
+    # A running apt/dpkg must finish: the unit has KillMode=mixed and a long stop timeout.
+    await broker.drain()
     return 0
+
+
+async def _purge_loop(broker: Broker):
+    """Delete audit day files past the retention period, at start and then hourly."""
+    while True:
+        try:
+            removed = await asyncio.to_thread(broker.purge_audit)
+        except OSError as e:
+            print(f"audit: purge failed: {e}", file=sys.stderr)
+            removed = []
+        if removed:
+            print(f"audit: deleted {len(removed)} expired day file(s)", file=sys.stderr)
+        await asyncio.sleep(PURGE_INTERVAL)
 
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="tuxbutler-brokerd")
     ap.add_argument("--rundir", default=RUNDIR)
-    ap.add_argument("--audit", default=AUDIT_PATH)
+    ap.add_argument("--audit", default=AUDIT_DIR, help="audit log directory")
+    ap.add_argument("--settings", default=SETTINGS_PATH)
     args = ap.parse_args(argv)
     if os.geteuid() != 0:
         print("tuxbutler-brokerd must run as root", file=sys.stderr)

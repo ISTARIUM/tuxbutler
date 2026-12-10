@@ -23,7 +23,10 @@ with Windows; partitions are never changed.
 ## Trying the alpha
 
 Ubuntu 24.04 only, needs root. The script shows what it will change and asks before it starts;
-`dev/uninstall.sh` undoes everything.
+`dev/uninstall.sh` undoes everything except the audit log (`--purge` deletes that too).
+
+The broker keeps its audit log for 30 days. `tuxbutler retention` shows the period,
+`tuxbutler retention 90` changes it; `tuxbutler log` shows the last entries.
 
 ```sh
 rm -rf ~/tuxbutler-test && mkdir ~/tuxbutler-test \
@@ -32,7 +35,7 @@ rm -rf ~/tuxbutler-test && mkdir ~/tuxbutler-test \
   && sudo bash ~/tuxbutler-test/dev/laptop-test.sh
 ```
 
-Undo: `sudo sh ~/tuxbutler-test/dev/uninstall.sh`
+Undo: `sudo sh ~/tuxbutler-test/dev/uninstall.sh` (add `--purge` to delete the audit log)
 
 ## Licence
 

@@ -13,6 +13,11 @@ RuntimeDirectoryMode=0755
 RuntimeDirectoryPreserve=yes
 LogsDirectory=tuxbutler
 LogsDirectoryMode=0700
+StateDirectory=tuxbutler-broker
+StateDirectoryMode=0700
+# Stop: SIGTERM to the broker only; it waits for a running apt/dpkg before it exits.
+KillMode=mixed
+TimeoutStopSec=3700
 # The broker runs package maintainer scripts as root; it still has no business in homes.
 ProtectHome=yes
 PrivateTmp=yes

@@ -1,6 +1,6 @@
 # tuxbutler — Specification v0.1 (draft)
 
-Status: draft for review, 2026-12-08 (rev. 4: M1 implemented, see §15). Decisions in §13.
+Status: draft for review, 2026-12-08 (rev. 5: M1 implemented, see §15; review fixes 2026-12-10). Decisions in §13.
 
 ## 1. Purpose
 
@@ -116,18 +116,27 @@ responses and streamed events carry the same `id`. Versioned via a `hello` messa
 
 ### 5.2 Whitelist v1
 Arguments are validated against strict patterns (package names, unit names, printer URIs).
+Services are an allowlist keyed by the canonical systemd id: a blocklist leaves every new unit
+(`debug-shell`, `systemd-reboot`, `systemd-fsck@…`) as a hole. apt names must exist exactly
+(no regex, no `+`/`-` suffix); installs and upgrades run with `--no-remove`. Change and confirm
+actions are validated again under the change lock; if the result differs from what was
+approved, or the approval is older than its TTL, the action does not run. At most 5 confirm
+requests wait at a time.
 Paths into `/home`, `/root`, `/media`, `/mnt`, `/run/media`, `/run/user` are rejected.
 
 | Area | Action | Tier |
 |---|---|---|
 | Packages | `pkg.search`, `pkg.info`, `pkg.list_installed`, `pkg.updates` | read |
 | | `pkg.install`, `pkg.remove` (apt from configured repos, flatpak from Flathub, snap) | change |
+| | `pkg.remove` that takes other packages along (apt simulation, list shown on approval) | confirm |
+| | removal that touches a protected package (AppArmor, auditd, systemd, display manager, bootloader, running kernel, snapd, …), directly or as a side effect | never |
 | | `pkg.upgrade_all` (apt, flatpak, snap refresh) | change |
 | | `pkg.add_repo` (PPA, third-party apt repo) | confirm |
 | | `pkg.purge`, `pkg.autoremove` | confirm |
-| Services | `svc.status`, `svc.list_failed` | read |
-| | `svc.start/stop/restart/enable/disable` | change |
-| | same on protected units (brokerd, agentd, apparmor, auditd, snapper, display manager, network manager) | never / confirm for restart of DM and NM |
+| Services | `svc.status` (unit state only, no process tree), `svc.list_failed` | read |
+| | `svc.start/stop/restart/enable/disable` on allowlisted leaf units (bluetooth, cups, …) | change |
+| | switching off protection (ufw, update timers) or on remote access (ssh); restart of display and network manager | confirm |
+| | every unit not on the allowlist, including templates (`@`) | never |
 | Logs | `log.system` (journal, system units only, owner UIDs filtered out) | read |
 | Hardware | `hw.info` (lspci, lsusb, lsblk without mountpoints of data partitions), `hw.drivers_list` | read |
 | | `hw.driver_install` (ubuntu-drivers) | confirm |
@@ -136,7 +145,7 @@ Paths into `/home`, `/root`, `/media`, `/mnt`, `/run/media`, `/run/user` are rej
 | | `net.wifi_connect`, `net.dns_set`, `net.vpn_import` | change |
 | Printing | `print.list`, `print.add`, `print.remove`, `print.set_default` (CUPS) | change |
 | Settings | `sys.timezone`, `sys.locale`, `sys.keyboard`, `sys.hostname` | change |
-| Disk | `disk.usage` (df, system mounts only), `disk.clean_caches` (apt/journal) | read / change |
+| Disk | `disk.usage` (df, system mount points only), `disk.clean_caches` (apt cache) | read / change |
 | Snapshots | `snap.list`, `snap.create` | read / change |
 | | `snap.rollback` | confirm |
 | Power | `power.reboot` | confirm |
@@ -166,12 +175,16 @@ download from URLs, anything with a shell string.
 ## 6. Data isolation (defence in depth)
 1. **Unix permissions**: owner homes `0700`; agent in no owner group.
 2. **systemd**: agentd runs with `ProtectHome=yes`, `InaccessiblePaths=/media /mnt /run/media`,
-   `ProtectProc=invisible`, `PrivateTmp=yes`. The agent cannot see owner processes or files.
+   `ProtectProc=invisible`, `PrivateTmp=yes`, system bus socket inaccessible. The agent cannot
+   see owner processes or files.
 3. **AppArmor** profile for the agent process tree (Claude Code, its child shells and
    tools): deny `/home/**`, `/root/**`, `/media/**`, `/mnt/**`, `/run/user/**`, other users'
-   `/proc/*/environ|cmdline`, owner D-Bus session buses.
+   `/proc/*/environ|cmdline`, all D-Bus (the system bus answers process lists with command
+   lines and would bypass the broker).
 4. **Broker filters**: path arguments into data locations rejected; system journal queries
-   exclude owner UIDs; output scrubbed of owner home paths.
+   drop entries tied to an owner by uid, login uid, session or object uid, and entries of
+   programs that quote what a person ran (cron, sudo, pkexec, logind, …); output scrubbed of
+   whole paths below data roots; `disk.usage` shows system mount points only.
 5. **Dual boot**: Windows/NTFS and other data partitions count as user data and are
    never mounted for or exposed to the agent. A BitLocker volume is unreadable without its
    key anyway; the real risk is damage, not reading. Therefore no action touches partitions,
@@ -214,12 +227,16 @@ if the broker is down, executes the equivalent itself:
 5. `uninstall`.
 
 ## 10. Audit
-1. Broker writes `/var/log/tuxbutler/audit.jsonl`: time, request id, action, args, tier,
-   approver, snapshot id, exit code, duration. Root-owned, append-only (`chattr +a`),
-   readable by `tuxbutler-users` via CLI.
-2. `auditd` rules record `execve` of uid `tuxbutler` and writes to tuxbutler config, as an
+1. Broker writes `/var/log/tuxbutler/audit-YYYY-MM-DD.jsonl` (one file per UTC day): time,
+   request id, action, args, tier, approver, snapshot id, exit code, duration. Root-owned,
+   append-only (`chattr +a`), readable by `tuxbutler-users` via CLI. Every request ends with
+   a final record (`ok`, `failed`, `rejected`, `expired`, `error`).
+2. Retention: day files older than N days are deleted (default 30, 1..3650), at broker start
+   and hourly. The owner sets N with `tuxbutler retention <days>`; the agent can only request
+   it as confirm action `audit.retention`. Stored in `/var/lib/tuxbutler-broker/settings.json`.
+3. `auditd` rules record `execve` of uid `tuxbutler` and writes to tuxbutler config, as an
    independent second record.
-3. Chat transcripts stay in the agent home; owner can view and delete them via CLI.
+4. Chat transcripts stay in the agent home; owner can view and delete them via CLI.
 
 ## 11. Agent runtime
 1. v1: Claude Code, logged in with the owner's Claude subscription (device login during

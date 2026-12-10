@@ -16,7 +16,7 @@ ME = os.getuid()
 
 def serve(tmp_path, policy, fn):
     async def scenario():
-        broker = Broker(AuditLog(str(tmp_path / "audit.jsonl")), policy, runner=FakeRunner())
+        broker = Broker(AuditLog(str(tmp_path / "audit")), policy, runner=FakeRunner())
         servers = await start_servers(broker, str(tmp_path))
         try:
             return await asyncio.to_thread(fn, str(tmp_path / "broker.sock"),
@@ -51,7 +51,7 @@ def test_agent_uid_is_turned_away_at_approve_socket(tmp_path):
             return c.request("pending")
     res = serve(tmp_path, FakePolicy(ME, APPROVER_GID), flow)
     assert res["type"] == "error" and res["error"] == "not allowed"
-    rec = AuditLog(str(tmp_path / "audit.jsonl")).tail(1)[0]
+    rec = AuditLog(str(tmp_path / "audit")).tail(1)[0]
     assert rec["action"] == "connect:approve" and rec["status"] == "rejected"
 
 
@@ -106,3 +106,30 @@ def test_garbage_does_not_kill_connection(tmp_path):
             return err, c.hello()
     err, hello = serve(tmp_path, FakePolicy(ME, APPROVER_GID), flow)
     assert err["type"] == "error" and hello["type"] == "hello"
+
+
+def test_internal_error_still_gets_an_answer(tmp_path):
+    def flow(bsock, asock, broker):
+        async def boom(*a, **kw):
+            raise RuntimeError("unexpected")
+        broker.call = boom
+        with Client(bsock, timeout=5) as c:
+            return c.request("call", action="pkg.search", args={"query": "gimp"})
+    res = serve(tmp_path, FakePolicy(ME, APPROVER_GID), flow)
+    assert res["type"] == "error" and res["error"] == "internal error"
+
+
+def test_owner_reads_and_sets_retention(tmp_path):
+    class Owner(FakePolicy):
+        def may_approve(self, peer):
+            return peer.uid == ME
+
+    def flow(bsock, asock, broker):
+        with Client(asock, timeout=5) as c:
+            before = c.request("retention")["days"]
+            res = c.request("retention_set", days=60)
+            bad = c.request("retention_set", days=-1)
+        return before, res, bad
+    before, res, bad = serve(tmp_path, Owner(-1, APPROVER_GID), flow)
+    assert before == 30 and res["status"] == "ok" and res["days"] == 60
+    assert bad["status"] == "rejected"

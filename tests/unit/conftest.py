@@ -34,14 +34,48 @@ class FakeRunner:
         return StepResult(self.exit, self.output)
 
 
+class FakeSystem:
+    """Answers the broker's read-only lookups (systemctl show, apt-cache, dpkg-query, apt-get -s)."""
+
+    def __init__(self):
+        self.unit_ids = {}  # requested name -> canonical id
+        self.available = {"vlc", "g++", "gimp", "libreoffice", "auditd"}
+        self.installed = {"vlc", "gimp", "libaudit1", "auditd"}
+        self.removal = {}  # package -> extra packages apt would remove with it
+        self.autoremove = ["linux-image-6.8.0-1-generic"]
+        self.queries = []
+
+    def __call__(self, argv):
+        self.queries.append(tuple(argv))
+        if argv[:2] == ["systemctl", "show"]:
+            return self.unit_ids.get(argv[-1], argv[-1]) + "\n"
+        if argv[:2] == ["apt-cache", "pkgnames"]:
+            return "".join(f"{p}\n" for p in sorted(self.available) if p.startswith(argv[2]))
+        if argv[:2] == ["dpkg-query", "-W"]:
+            n = argv[-1]
+            return f"{n}\tii \n" if n in self.installed else ""
+        if argv[:2] == ["apt-get", "-s"]:
+            verb, names = argv[3], argv[4:]
+            if verb == "autoremove":
+                gone = self.autoremove
+            else:
+                gone = [n for n in names if n in self.installed]
+                gone += [x for n in gone for x in self.removal.get(n, [])]
+            tag = "Purg" if verb == "purge" else "Remv"
+            return "".join(f"{tag} {p} [1.0]\n" for p in gone)
+        return ""
+
+
 @pytest.fixture(autouse=True)
-def no_systemctl(monkeypatch):
-    monkeypatch.setattr(actions, "unit_aliases", lambda unit: {unit})
+def system(monkeypatch):
+    fake = FakeSystem()
+    monkeypatch.setattr(actions, "system_query", fake)
+    return fake
 
 
 @pytest.fixture
 def audit(tmp_path):
-    return AuditLog(str(tmp_path / "audit.jsonl"))
+    return AuditLog(str(tmp_path / "audit"))
 
 
 @pytest.fixture

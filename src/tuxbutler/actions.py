@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -35,11 +36,12 @@ class Step:
 class Action:
     name: str
     tier: str | Callable[[dict], str]
-    build: Callable[[dict], list[Step]]
+    build: Callable[[dict], list[Step]] | None
     params: dict[str, Param] = field(default_factory=dict)
     refine: Callable[[dict], None] | None = None  # cross-field checks after per-field validation
     post: Callable[[str], str] | None = None  # filters output before it leaves the broker
     timeout: int = 120
+    run: Callable[[dict], str] | None = None  # broker-internal action instead of argv steps
 
     def validate(self, args) -> dict:
         if args is None:
@@ -65,6 +67,20 @@ class Action:
         return self.tier(args) if callable(self.tier) else self.tier
 
 
+# --- system queries ---------------------------------------------------------
+
+QUERY_ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"}
+
+
+def system_query(argv: list[str]) -> str:
+    """Read-only lookup during validation (unit ids, package plans). Empty on any failure."""
+    try:
+        return subprocess.run(argv, capture_output=True, text=True, timeout=60, check=False,
+                              env=QUERY_ENV, stdin=subprocess.DEVNULL).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
 # --- packages ---------------------------------------------------------------
 
 SOURCES = ("apt", "flatpak", "snap")
@@ -75,9 +91,91 @@ APT_GET = ("apt-get", "-y", "-q",
            "-o", "Dpkg::Options::=--force-confdef", "-o", "Dpkg::Options::=--force-confold")
 FLATPAK = ("flatpak", "--system")
 
+# Never removed by the agent, not even as a side effect of removing something else.
+PROTECTED_APT = frozenset({
+    "apparmor", "auditd", "libaudit1", "libaudit-common", "systemd", "systemd-sysv", "libsystemd0",
+    "dbus", "dbus-daemon", "dbus-broker", "polkitd", "pkexec", "sudo", "login", "passwd",
+    "apt", "dpkg", "libc6", "init", "base-files", "coreutils", "bash", "python3", "python3-minimal",
+    "gdm3", "sddm", "lightdm", "gnome-shell", "ubuntu-desktop", "ubuntu-desktop-minimal",
+    "network-manager", "grub-common", "grub2-common", "grub-pc", "grub-efi-amd64",
+    "grub-efi-amd64-signed", "shim-signed", "linux-generic", "linux-image-generic",
+    "linux-generic-hwe-24.04", "linux-image-generic-hwe-24.04", "linux-firmware",
+    "snapd", "flatpak", "snapper", "cryptsetup", "lvm2", "tuxbutler",
+})
+PROTECTED_SNAPS = frozenset({"snapd", "bare", "core", "core18", "core20", "core22", "core24"})
 
-def _name_matches_source(a):
+
+def protected_apt() -> frozenset[str]:
+    """Static list plus the running kernel (old kernels may go, the booted one never)."""
+    rel = os.uname().release
+    return PROTECTED_APT | {f"linux-image-{rel}", f"linux-modules-{rel}",
+                            f"linux-modules-extra-{rel}"}
+
+
+def apt_available(name: str) -> bool:
+    """Exact package name known to apt. apt-get would otherwise read `.` as a regex and a
+    trailing `+`/`-` as install/remove, so `gnome-shell.` or `vlc-` never reach it."""
+    return name in system_query(["apt-cache", "pkgnames", name]).split()
+
+
+def apt_installed(name: str) -> bool:
+    out = system_query(["dpkg-query", "-W", "-f=${Package}\t${db:Status-Abbrev}\n", name])
+    for line in out.splitlines():
+        pkg, _, status = line.partition("\t")
+        if pkg == name and status.startswith("ii"):
+            return True
+    return False
+
+
+def apt_plan(verb: str, *names: str) -> list[str]:
+    """Packages apt-get would remove (simulation, nothing changes)."""
+    out = system_query(["apt-get", "-s", "-q", verb, *names])
+    return sorted({l.split()[1] for l in out.splitlines() if l.startswith(("Remv ", "Purg "))})
+
+
+def _plan_removal(a, verb, names=()):
+    removes = apt_plan(verb, *names)
+    if names and not removes:
+        raise ValidationError("apt: simulation shows nothing to remove")
+    a["removes"] = removes
+
+
+def _refine_pkg(a):
     _NAME_BY_SOURCE[a["source"]](a["name"])
+
+
+def _refine_install(a):
+    _refine_pkg(a)
+    if a["source"] == "apt" and not apt_available(a["name"]):
+        raise ValidationError("apt: no package with exactly this name")
+
+
+def _refine_apt_removal(a, verb):
+    if not apt_installed(a["name"]):
+        raise ValidationError("apt: no installed package with exactly this name")
+    _plan_removal(a, verb, (a["name"],))
+
+
+def _refine_remove(a):
+    _refine_pkg(a)
+    if a["source"] == "apt":
+        _refine_apt_removal(a, "remove")
+
+
+def _removal_tier(base):
+    """NEVER if a protected package would go; CONFIRM if more than the named package goes."""
+    def tier(a):
+        if a.get("source") == "snap" and a["name"] in PROTECTED_SNAPS:
+            return NEVER
+        removes = a.get("removes")
+        if removes is None:
+            return base
+        if set(removes) & protected_apt():
+            return NEVER
+        if base == CHANGE and removes != [a["name"]]:
+            return CONFIRM  # takes other packages with it: the owner sees the list
+        return base
+    return tier
 
 
 def _pkg_search(a):
@@ -109,7 +207,8 @@ def _pkg_updates(a):
 
 def _pkg_install(a):
     n = a["name"]
-    return {"apt": [Step(("apt-get", "update", "-q")), Step((*APT_GET, "install", n))],
+    # --no-remove: apt aborts instead of removing conflicting packages on the side.
+    return {"apt": [Step(("apt-get", "update", "-q")), Step((*APT_GET, "--no-remove", "install", n))],
             "flatpak": [Step((*FLATPAK, "install", "-y", "--noninteractive", "flathub", n))],
             "snap": [Step(("snap", "install", n))]}[a["source"]]
 
@@ -123,50 +222,66 @@ def _pkg_remove(a):
 
 def _pkg_upgrade_all(a):
     return [Step(("apt-get", "update", "-q")),
-            Step((*APT_GET, "upgrade")),
+            Step((*APT_GET, "--no-remove", "upgrade")),
             Step((*FLATPAK, "update", "-y", "--noninteractive"), optional=True),
             Step(("snap", "refresh"), optional=True)]
 
 
 # --- services ---------------------------------------------------------------
 
-# Never touched by the agent. Checked against every alias of the requested unit.
-PROTECTED_UNITS = frozenset({
-    "apparmor.service", "auditd.service", "dbus.service", "polkit.service",
-    "systemd-journald.service", "systemd-logind.service", "snapperd.service",
-    "snapper-timeline.timer", "snapper-cleanup.timer",
-})
-PROTECTED_PREFIXES = ("tuxbutler-", "user@", "user-runtime-dir@")
-# Restart allowed with owner approval; any other verb is never.
-RESTART_WITH_CONFIRM = frozenset({
-    "display-manager.service", "gdm.service", "gdm3.service", "sddm.service",
-    "lightdm.service", "NetworkManager.service",
-})
+# Allowlist (spec §5.2): a unit not listed here cannot be started, stopped, enabled or
+# disabled. Keys are canonical systemd ids, so an alias lands on the same entry. Leaf
+# services only, so stopping one takes nothing protected down with it. No templates (`@`).
+_ALL = dict.fromkeys(("start", "stop", "restart", "enable", "disable"), CHANGE)
+_GUARD = {**_ALL, "stop": CONFIRM, "disable": CONFIRM}  # switching it off lowers protection
+_REMOTE = {**_ALL, "start": CONFIRM, "enable": CONFIRM}  # switching it on opens access
+_RESTART_CONFIRM = {"restart": CONFIRM}
+SERVICE_POLICY: dict[str, dict[str, str]] = {
+    "bluetooth.service": _ALL,
+    "cups.service": _ALL,
+    "cups-browsed.service": _ALL,
+    "avahi-daemon.service": _ALL,
+    "ModemManager.service": _ALL,
+    "power-profiles-daemon.service": _ALL,
+    "thermald.service": _ALL,
+    "tlp.service": _ALL,
+    "fwupd.service": _ALL,
+    "fstrim.timer": _ALL,
+    "systemd-timesyncd.service": {"restart": CHANGE},
+    "snapd.service": {"restart": CHANGE},
+    "apt-daily.timer": _GUARD,
+    "apt-daily-upgrade.timer": _GUARD,
+    "unattended-upgrades.service": _GUARD,
+    "ufw.service": _GUARD,
+    "ssh.service": _REMOTE,
+    "NetworkManager.service": _RESTART_CONFIRM,
+    "gdm.service": _RESTART_CONFIRM,
+    "sddm.service": _RESTART_CONFIRM,
+    "lightdm.service": _RESTART_CONFIRM,
+}
 
 
-def unit_aliases(unit: str) -> set[str]:
-    """All names of `unit` (systemd aliases), so `gdm3` cannot sneak past `display-manager`."""
-    try:
-        out = subprocess.run(["systemctl", "show", "--property=Id,Names", "--value", "--", unit],
-                             capture_output=True, text=True, timeout=10, check=False).stdout
-    except (OSError, subprocess.TimeoutExpired):
-        out = ""
-    return {unit, *out.split()}
+def unit_id(unit: str) -> str:
+    """Canonical id of `unit`, so `gdm3` or `display-manager` resolve to `gdm.service`."""
+    out = system_query(["systemctl", "show", "--property=Id", "--value", "--", unit]).strip()
+    return out or unit
+
+
+def _canonical_unit(a):
+    a["unit"] = unit_id(a["unit"])
 
 
 def _svc_tier(verb):
-    def tier(a):
-        names = unit_aliases(a["unit"])
-        if names & RESTART_WITH_CONFIRM:
-            return CONFIRM if verb == "restart" else NEVER
-        if names & PROTECTED_UNITS or any(n.startswith(PROTECTED_PREFIXES) for n in names):
-            return NEVER
-        return CHANGE
-    return tier
+    return lambda a: SERVICE_POLICY.get(a["unit"], {}).get(verb, NEVER)
 
 
 def _svc(verb):
     return lambda a: [Step(("systemctl", verb, "--", a["unit"]))]
+
+
+# Plain state, no process tree: `systemctl status` lists command lines (spec §6.4).
+SVC_PROPERTIES = ("Id,Description,LoadState,ActiveState,SubState,UnitFileState,Result,"
+                  "ActiveEnterTimestamp,NRestarts,ExecMainStatus")
 
 
 # --- logs, hardware, disk, network ---------------------------------------------
@@ -180,37 +295,67 @@ def _journal(a):
     return [Step(tuple(argv))]
 
 
+# Any of these naming an owner account marks the entry as the owner's: cron jobs run as
+# root but carry the owner's login uid, logind and polkit log about owner sessions.
+_UID_FIELDS = ("_UID", "_AUDIT_LOGINUID", "_SYSTEMD_OWNER_UID", "OBJECT_UID",
+               "OBJECT_AUDIT_LOGINUID", "USER_ID")
+_UNSET_UID = 4294967295  # loginuid of processes never started from a login
+# Programs whose messages quote what a person ran, opened or logged in as.
+PERSONAL_IDENTIFIERS = frozenset({
+    "CRON", "cron", "anacron", "sudo", "su", "pkexec", "polkitd", "login", "sshd",
+    "gdm-password]", "gdm-autologin]", "gdm-session-worker", "gnome-keyring-daemon",
+    "systemd-logind", "at", "atd",
+})
+
+
+def _owner_uid(value) -> bool:
+    s = str(value)
+    if not s.isdigit():
+        return True  # unparsable: treat as personal
+    uid = int(s)
+    return OWNER_UID_MIN <= uid != NOBODY_UID and uid != _UNSET_UID
+
+
 def journal_filter(text: str) -> str:
-    """Keep only entries from system UIDs; owner processes never leave the broker (spec §6.4)."""
+    """Keep only entries of system processes; nothing about owner activity leaves the
+    broker (spec §6.4)."""
     out = []
     for line in text.splitlines():
         try:
             e = json.loads(line)
         except ValueError:
             continue
-        uid = e.get("_UID")
-        if uid is not None:
-            if not str(uid).isdigit():
-                continue
-            if OWNER_UID_MIN <= int(uid) != NOBODY_UID:
-                continue
+        if not isinstance(e, dict):
+            continue
+        if any(f in e and _owner_uid(e[f]) for f in _UID_FIELDS):
+            continue
+        if "_SYSTEMD_USER_UNIT" in e or "_SYSTEMD_USER_SLICE" in e:
+            continue
+        if e.get("SYSLOG_IDENTIFIER") in PERSONAL_IDENTIFIERS or e.get("_COMM") in PERSONAL_IDENTIFIERS:
+            continue
         msg = e.get("MESSAGE")
         if not isinstance(msg, str):
             continue
         try:
             ts = datetime.fromtimestamp(int(e["__REALTIME_TIMESTAMP"]) / 1e6, timezone.utc)
             stamp = ts.strftime("%Y-%m-%dT%H:%M:%SZ")
-        except (KeyError, ValueError):
+        except (KeyError, ValueError, TypeError):
             stamp = "?"
         src = e.get("_SYSTEMD_UNIT") or e.get("SYSLOG_IDENTIFIER") or "?"
         out.append(f"{stamp} {src}: {msg}")
     return "\n".join(out)
 
 
-def drop_data_mounts(text: str) -> str:
-    """df output without lines for mount points in data locations."""
-    return "\n".join(l for l in text.splitlines() if not v.is_data_path(l.split(" ", 1)[0])
-                     or not l.startswith("/"))
+# Mount points the agent may see. Everything else (a Windows partition under /windows, a
+# data disk under /data) stays hidden, wherever it is mounted.
+SYSTEM_MOUNTS = frozenset({"/", "/boot", "/boot/efi", "/efi", "/usr", "/var", "/var/log",
+                           "/var/lib", "/var/cache", "/tmp", "/opt", "/srv"})
+
+
+def system_mounts_only(text: str) -> str:
+    """df output reduced to system mount points (header and step lines kept)."""
+    return "\n".join(l for l in text.splitlines()
+                     if not l.startswith("/") or l.split(" ", 1)[0] in SYSTEM_MOUNTS)
 
 
 PRIORITY = v.OneOf("priority", ("emerg", "alert", "crit", "err", "warning", "notice", "info", "debug"))
@@ -223,28 +368,31 @@ def _a(name, tier, build, params=None, **kw) -> Action:
 ACTIONS: dict[str, Action] = {a.name: a for a in [
     # packages
     _a("pkg.search", READ, _pkg_search, {"query": Param(v.SEARCH_QUERY)}),
-    _a("pkg.info", READ, _pkg_info, PKG_PARAMS, refine=_name_matches_source),
+    _a("pkg.info", READ, _pkg_info, PKG_PARAMS, refine=_refine_pkg),
     _a("pkg.list_installed", READ, _pkg_list_installed,
        {"source": Param(SOURCE, required=False)}),
     _a("pkg.updates", READ, _pkg_updates, timeout=300),
-    _a("pkg.install", CHANGE, _pkg_install, PKG_PARAMS, refine=_name_matches_source, timeout=1800),
-    _a("pkg.remove", CHANGE, _pkg_remove, PKG_PARAMS, refine=_name_matches_source, timeout=900),
+    _a("pkg.install", CHANGE, _pkg_install, PKG_PARAMS, refine=_refine_install, timeout=1800),
+    _a("pkg.remove", _removal_tier(CHANGE), _pkg_remove, PKG_PARAMS, refine=_refine_remove,
+       timeout=900),
     _a("pkg.upgrade_all", CHANGE, _pkg_upgrade_all, timeout=3600),
-    _a("pkg.purge", CONFIRM, lambda a: [Step((*APT_GET, "purge", a["name"]))],
-       {"name": Param(v.APT_PACKAGE)}, timeout=900),
-    _a("pkg.autoremove", CONFIRM,
+    _a("pkg.purge", _removal_tier(CONFIRM), lambda a: [Step((*APT_GET, "purge", a["name"]))],
+       {"name": Param(v.APT_PACKAGE)}, refine=lambda a: _refine_apt_removal(a, "purge"),
+       timeout=900),
+    _a("pkg.autoremove", _removal_tier(CONFIRM),
        lambda a: [Step((*APT_GET, "autoremove")),
                   Step((*FLATPAK, "uninstall", "--unused", "-y", "--noninteractive"), optional=True)],
-       timeout=900),
+       refine=lambda a: _plan_removal(a, "autoremove"), timeout=900),
     _a("pkg.add_repo", CONFIRM, lambda a: [Step(("add-apt-repository", "-y", a["ppa"]))],
        {"ppa": Param(v.PPA)}, timeout=300),
     # services
     _a("svc.status", READ,
-       lambda a: [Step(("systemctl", "status", "--no-pager", "--lines=0", "--", a["unit"]))],
+       lambda a: [Step(("systemctl", "show", f"--property={SVC_PROPERTIES}", "--", a["unit"]))],
        {"unit": Param(v.unit_name)}),
     _a("svc.list_failed", READ,
        lambda a: [Step(("systemctl", "list-units", "--failed", "--no-pager", "--plain"))]),
-    *[_a(f"svc.{verb}", _svc_tier(verb), _svc(verb), {"unit": Param(v.unit_name)})
+    *[_a(f"svc.{verb}", _svc_tier(verb), _svc(verb), {"unit": Param(v.unit_name)},
+         refine=_canonical_unit)
       for verb in ("start", "stop", "restart", "enable", "disable")],
     # logs
     _a("log.system", READ, _journal,
@@ -264,11 +412,9 @@ ACTIONS: dict[str, Action] = {a.name: a for a in [
     _a("disk.usage", READ, lambda a: [Step((
         "df", "-h", "--output=target,fstype,size,used,avail,pcent",
         "-x", "tmpfs", "-x", "devtmpfs", "-x", "squashfs", "-x", "overlay", "-x", "efivarfs"))],
-       post=drop_data_mounts),
-    _a("disk.clean_caches", CHANGE, lambda a: [
-        Step(("apt-get", "clean")),
-        Step(("journalctl", "--vacuum-time=4weeks")),
-    ]),
+       post=system_mounts_only),
+    # Package cache only: a journal vacuum would also delete the owner's user journals.
+    _a("disk.clean_caches", CHANGE, lambda a: [Step(("apt-get", "clean"))]),
     # network
     _a("net.status", READ, lambda a: [
         Step(("nmcli", "-t", "-f", "STATE,CONNECTIVITY", "general", "status"), optional=True),

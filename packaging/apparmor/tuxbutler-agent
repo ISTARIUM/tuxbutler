@@ -11,7 +11,6 @@ profile tuxbutler-agent flags=(attach_disconnected) {
   file,
   network,
   unix,
-  dbus bus=system,
   signal (send, receive) peer=tuxbutler-agent,
   signal (receive) peer=unconfined,
   # Reading another process's environ/cmdline/mem needs ptrace read access: own tree only.
@@ -26,5 +25,8 @@ profile tuxbutler-agent flags=(attach_disconnected) {
   deny /mnt/** rwlkmx,
   deny /run/media/** rwlkmx,
   deny /run/user/** rwlkmx,
-  deny dbus bus=session,
+  # No D-Bus at all: the system bus answers process lists and command lines, and the
+  # session bus belongs to the owner. The broker socket is the only way to the system.
+  deny dbus,
+  deny /run/dbus/system_bus_socket rw,
 }

@@ -26,7 +26,10 @@ def _fmt_args(args: dict) -> str:
 
 
 def cmd_pending(c: Client, a) -> int:
-    items = c.request("pending").get("pending", [])
+    res = c.request("pending")
+    if _failed(res):
+        return 1
+    items = res.get("pending", [])
     if not items:
         print("Nothing waiting for approval.")
     for p in items:
@@ -52,12 +55,35 @@ def cmd_decide(c: Client, a) -> int:
     return 0 if res.get("status") in ("approved", "denied") else 1
 
 
+def _failed(res: dict) -> bool:
+    if res.get("type") == "error" or res.get("status") not in ("ok", None):
+        print(f"Error: {res.get('error') or res.get('status')}", file=sys.stderr)
+        return True
+    return False
+
+
 def cmd_log(c: Client, a) -> int:
     res = c.request("audit_tail", n=a.n)
+    if _failed(res):
+        return 1
     for r in res.get("records", []):
         print(json.dumps(r, ensure_ascii=False) if a.json else
               f"{r.get('ts', '')[:19]}  {r.get('status', ''):9} {r.get('action', '')} "
               f"{_fmt_args(r['args']) if isinstance(r.get('args'), dict) else ''}")
+    return 0
+
+
+def cmd_retention(c: Client, a) -> int:
+    if a.days is None:
+        res = c.request("retention")
+        if _failed(res):
+            return 1
+        print(f"Audit log is kept for {res['days']} days.")
+        return 0
+    res = c.request("retention_set", days=a.days)
+    if _failed(res):
+        return 1
+    print(res["output"])
     return 0
 
 
@@ -74,7 +100,10 @@ def main(argv=None) -> int:
     p = sub.add_parser("log", help="recent broker actions")
     p.add_argument("n", nargs="?", type=int, default=20)
     p.add_argument("--json", action="store_true")
+    p = sub.add_parser("retention", help="show or set how many days the audit log is kept")
+    p.add_argument("days", nargs="?", type=int)
     a = ap.parse_args(argv)
-    handler = {"pending": cmd_pending, "approve": cmd_decide, "deny": cmd_decide, "log": cmd_log}
+    handler = {"pending": cmd_pending, "approve": cmd_decide, "deny": cmd_decide, "log": cmd_log,
+               "retention": cmd_retention}
     with _connect(a.socket) as c:
         return handler[a.cmd](c, a)

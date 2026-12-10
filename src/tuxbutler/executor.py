@@ -22,11 +22,11 @@ SAFE_ENV = {
     "NO_COLOR": "1",
 }
 MAX_OUTPUT = 32 * 1024
-_DATA_PATH = re.compile(r"/(home|root|media|mnt|run/media|run/user)/[^\s/'\"]+")
+_DATA_PATH = re.compile(r"/(home|root|media|mnt|run/media|run/user)/[^\s'\"]+")
 
 
 def scrub(text: str) -> str:
-    """Replace the first path element below a data root (user names, volume labels)."""
+    """Replace the whole path below a data root (user names, file and volume names)."""
     return _DATA_PATH.sub(lambda m: f"/{m.group(1)}/<redacted>", text)
 
 
@@ -63,6 +63,8 @@ class Runner:
 
 def execute(action: Action, args: dict, tier: str, runner: Runner) -> ExecResult:
     """Read actions run every step; change actions stop at the first failure."""
+    if action.run:
+        return ExecResult(0, action.run(args))
     parts, exit_code = [], 0
     for step in action.build(args):
         r = runner.run(step.argv, action.timeout)

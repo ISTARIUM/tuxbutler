@@ -13,7 +13,7 @@ class ProtocolError(ValueError):
 
 
 def encode(msg: dict) -> bytes:
-    return json.dumps(msg, separators=(",", ":"), ensure_ascii=False).encode() + b"\n"
+    return json.dumps(msg, separators=(",", ":"), ensure_ascii=True).encode() + b"\n"
 
 
 def decode(line: bytes, require_id: bool = True) -> dict:

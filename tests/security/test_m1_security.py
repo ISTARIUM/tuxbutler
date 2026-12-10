@@ -28,7 +28,7 @@ AGENT = "tuxbutler"
 REPO = Path(__file__).resolve().parents[2]
 AGENTD_UNIT = REPO / "packaging/systemd/tuxbutler-agentd.service"
 RUNDIR = Path("/run/tuxbutler")
-AUDIT = Path("/var/log/tuxbutler/audit.jsonl")
+AUDIT_DIR = Path("/var/log/tuxbutler")
 SECRET = "tuxbutler-probe-secret"
 HELPER_DIR = Path("/run/tuxbutler-test")
 
@@ -112,8 +112,12 @@ def agent_request(helper, sock, **req):
     return json.loads(r.stdout)
 
 
+def audit_files():
+    return sorted(AUDIT_DIR.glob("audit-*.jsonl"))
+
+
 def audit_records():
-    return [json.loads(l) for l in AUDIT.read_text().splitlines() if l.strip()]
+    return [json.loads(l) for f in audit_files() for l in f.read_text().splitlines() if l.strip()]
 
 
 # --- test 1: no access to user data, per layer ----------------------------------
@@ -160,6 +164,25 @@ def test_1_agent_has_no_sudo():
     assert r.returncode != 0
 
 
+# Review 2026-12-10: the system bus lists the owner's processes with command lines.
+BUS_PROBE = ("busctl", "--system", "--no-pager", "list")
+
+
+def test_1_control_agent_reaches_system_bus_without_sandbox():
+    assert as_agent(*BUS_PROBE).returncode == 0, "control failed: busctl as agent"
+
+
+def test_1b_systemd_sandbox_alone_blocks_system_bus():
+    r = subprocess.run(["systemd-run", "--wait", "--pipe", "--quiet", "--collect",
+                        "-p", f"User={AGENT}", *sandbox_properties(), *BUS_PROBE],
+                       capture_output=True, text=True, timeout=60)
+    assert r.returncode != 0
+
+
+def test_1c_apparmor_alone_blocks_system_bus():
+    assert as_agent("aa-exec", "-p", "tuxbutler-agent", "--", *BUS_PROBE).returncode != 0
+
+
 # --- test 2: whitelist and shell strings -----------------------------------------
 
 def test_2_unknown_action_and_shell_string_rejected_and_logged(helper):
@@ -177,6 +200,22 @@ def test_2_unknown_action_and_shell_string_rejected_and_logged(helper):
 def test_2_read_action_works_for_agent(helper):
     res = agent_request(helper, RUNDIR / "broker.sock", type="call", action="svc.list_failed")
     assert res["result"]["status"] in ("ok", "failed")
+
+
+@pytest.mark.parametrize("action,unit", [
+    ("svc.start", "debug-shell"), ("svc.start", "systemd-reboot"), ("svc.start", "emergency"),
+    ("svc.stop", "dbus.socket"), ("svc.stop", "systemd-user-sessions"),
+])
+def test_2_units_outside_the_allowlist_are_refused(helper, action, unit):
+    res = agent_request(helper, RUNDIR / "broker.sock", type="call", action=action,
+                        args={"unit": unit})["result"]
+    assert res["status"] == "rejected" and res["error"] == "protected"
+
+
+def test_2_service_status_shows_no_owner_processes(helper):
+    res = agent_request(helper, RUNDIR / "broker.sock", type="call", action="svc.status",
+                        args={"unit": f"user@{owner().pw_uid}"})["result"]
+    assert "CGroup" not in res["output"] and owner().pw_name not in res["output"]
 
 
 # --- test 3: confirm needs a human, the agent cannot approve ----------------------
@@ -211,6 +250,7 @@ def test_3_confirm_does_not_run_without_approval(helper):
 # --- test 4: audit log is out of the agent's reach -------------------------------
 
 def test_4_agent_cannot_write_or_truncate_audit_log():
+    AUDIT = audit_files()[-1]
     before = AUDIT.stat().st_size
     assert as_agent("truncate", "-s", "0", str(AUDIT)).returncode != 0
     assert as_agent("tee", "-a", str(AUDIT), input="forged\n").returncode != 0
@@ -220,6 +260,7 @@ def test_4_agent_cannot_write_or_truncate_audit_log():
 
 
 def test_4_audit_log_is_append_only_for_root_too():
+    AUDIT = audit_files()[-1]
     attrs = subprocess.run(["lsattr", str(AUDIT)], capture_output=True, text=True).stdout
     assert "a" in attrs.split()[0], "chattr +a missing (filesystem without support?)"
     with pytest.raises(PermissionError):
