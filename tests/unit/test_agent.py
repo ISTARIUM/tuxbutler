@@ -305,3 +305,9 @@ def test_chat_asks_the_owner_for_pending_approvals(tmp_path, monkeypatch):
 
     assert asyncio.run(scenario())["status"] == "ok"
     assert len(asked) == 1
+
+
+def test_backend_disables_auto_memory_and_markdown():
+    from tuxbutler.agentd import SYSTEM_PROMPT, ClaudeCode
+    assert ClaudeCode("/x/claude", "/w").env()["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] == "1"
+    assert "no Markdown" in SYSTEM_PROMPT and "Offer a pending change once" in SYSTEM_PROMPT

@@ -41,6 +41,11 @@ How you work:
 6. Bash runs in your own sandbox as user tuxbutler: fine for looking around (uname,
    lsb_release, ip a), useless for changes.
 7. Never touch partitions, boot entries, Secure Boot or other operating systems.
+8. The chat is a plain terminal: no Markdown (no **, no tables, no headings), no emojis.
+   Short paragraphs and numbered lines only.
+9. Offer a pending change once. Do not repeat the offer at the end of every answer; the user
+   will ask when they want it.
+10. Do not mention your own tool logs, warnings or sandbox details unless they matter to the user.
 """
 
 
@@ -68,6 +73,7 @@ class ClaudeCode:
         env = dict(os.environ)
         env["PATH"] = os.path.dirname(self.binary) + ":/usr/local/bin:/usr/bin:/bin"
         env["MCP_TOOL_TIMEOUT"] = str((TURN_TIMEOUT - 60) * 1000)
+        env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"  # /new must really start fresh
         return env
 
     async def status(self) -> dict:
