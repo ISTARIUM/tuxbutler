@@ -17,6 +17,8 @@ CHAT_SOCK = "/run/tuxbutler/chat.sock"
 APPROVE_SOCK = "/run/tuxbutler/approve.sock"
 DIM, BOLD, RESET = ("\033[2m", "\033[1m", "\033[0m") if sys.stdout.isatty() else ("", "", "")
 HELP = "Type your message. /new starts a new conversation, /exit or Ctrl-D quits."
+# Bare words too: people type "exit" and the agent cannot close the chat for them.
+EXIT_WORDS = {"/exit", "/quit", "exit", "quit"}
 
 
 def _connect(path: str) -> Client:
@@ -150,7 +152,7 @@ def run(new: bool = False, path: str = CHAT_SOCK, approve_path: str = APPROVE_SO
             return 0
         if not text:
             continue
-        if text in ("/exit", "/quit"):
+        if text.lower() in EXIT_WORDS:
             return 0
         if text == "/new":
             c.request("new")

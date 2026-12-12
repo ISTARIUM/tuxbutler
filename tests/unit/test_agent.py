@@ -311,3 +311,4 @@ def test_backend_disables_auto_memory_and_markdown():
     from tuxbutler.agentd import SYSTEM_PROMPT, ClaudeCode
     assert ClaudeCode("/x/claude", "/w").env()["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] == "1"
     assert "no Markdown" in SYSTEM_PROMPT and "Offer a pending change once" in SYSTEM_PROMPT
+    assert "tuxbutler log" in SYSTEM_PROMPT and "tuxbutler-brokerd" in SYSTEM_PROMPT
