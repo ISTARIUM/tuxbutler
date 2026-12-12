@@ -29,6 +29,7 @@ MCP_BIN = "/usr/lib/tuxbutler/bin/tuxbutler-mcp"
 MAX_TEXT = 8000
 TURN_TIMEOUT = 45 * 60  # a confirm action may wait 15 minutes for the owner
 BUTLER_TIMEOUT = 15 * 60  # same approval wait for owner-account actions
+KILL_GRACE = 3.0  # SIGTERM first, SIGKILL for whatever still runs after this
 TOOLS = ("Bash", "Read", "Glob", "Grep", "WebSearch", "WebFetch")
 
 SYSTEM_PROMPT = """\
@@ -127,6 +128,8 @@ class ClaudeCode:
         proc.stdin.write(text.encode())
         proc.stdin.close()
         new_session, got_result = None, False
+        # Read alongside stdout: a full stderr pipe would block the process (and the turn).
+        err_task = asyncio.create_task(_tail(proc.stderr))
         try:
             async for line in proc.stdout:
                 try:
@@ -148,9 +151,10 @@ class ClaudeCode:
                     if ev.get("is_error") or ev.get("subtype") != "success":
                         await emit({"event": "error",
                                     "text": str(ev.get("result") or ev.get("subtype"))})
-            err = await proc.stderr.read()
+            err = await err_task
             rc = await proc.wait()
         except BaseException:
+            err_task.cancel()
             _kill(proc)
             raise
         if not got_result:
@@ -159,11 +163,45 @@ class ClaudeCode:
         return new_session
 
 
-def _kill(proc) -> None:
+async def _tail(stream, keep: int = 64 * 1024) -> bytes:
+    """Everything from `stream` until EOF, keeping only the last `keep` bytes."""
+    buf = b""
+    while chunk := await stream.read(65536):
+        buf = (buf + chunk)[-keep:]
+    return buf
+
+
+def _kill(proc, grace: float = KILL_GRACE) -> None:
+    """SIGTERM to the whole process group; SIGKILL after `grace` seconds if it still runs."""
     try:
         os.killpg(proc.pid, signal.SIGTERM)
     except ProcessLookupError:
+        return
+
+    def hard():
+        if proc.returncode is None:  # not reaped yet, so the group id is still this one
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+    try:
+        asyncio.get_running_loop().call_later(grace, hard)
+    except RuntimeError:  # no loop: nothing left to wait with
         pass
+
+
+class _Lines:
+    """The chat connection's reader with room to put one read line back: a line the turn's
+    watch read in the same wake-up as the turn ended belongs to the next request."""
+
+    def __init__(self, reader: asyncio.StreamReader):
+        self.reader, self.held = reader, []
+
+    async def readline(self) -> bytes:
+        return self.held.pop(0) if self.held else await self.reader.readline()
+
+    def hold(self, line: bytes) -> None:
+        self.held.append(line)
 
 
 class _Turn:
@@ -204,6 +242,7 @@ class Agent:
             await writer.drain()
 
         peer = peer_of(writer.get_extra_info("socket"))
+        reader = _Lines(reader)
         try:
             # Same people who may approve: the owner group, never the agent itself.
             if not self.policy.may_approve(peer):
@@ -290,6 +329,11 @@ class Agent:
             if watch in done and watch.exception() is None and not watch.result():
                 return None  # client gone
             return {"type": "result", "status": "cancelled"}
+        if watch in done:
+            # Turn and watch ended together: the line is a late butler answer (consumed
+            # here) or the client's next request (kept for the connection loop).
+            if not self._butler_reply(state, watch) and watch.exception() is None:
+                reader.hold(watch.result())
         watch.cancel()
         await asyncio.gather(watch, return_exceptions=True)
         try:

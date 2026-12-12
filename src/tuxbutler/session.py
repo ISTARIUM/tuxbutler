@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 from .butler import READ, Butler, Rejected
 from .client import Client, access_hint
 from .display import args_line, tool_line
-from .protocol import BUTLER_MAX_LINE
+from .protocol import BUTLER_MAX_LINE, ProtocolError
 
 CHAT_SOCK = "/run/tuxbutler/chat.sock"
 APPROVE_SOCK = "/run/tuxbutler/approve.sock"
@@ -103,6 +103,7 @@ class Approvals:
         self.open: dict[str, tuple[Prompt, Future]] = {}  # asked, answer still outstanding
         self.client: Client | None = None
         self._lock = threading.Lock()
+        self._open_lock = threading.Lock()  # `open` is also changed by the answer threads
 
     def check(self) -> None:
         if not self._lock.acquire(blocking=False):
@@ -112,12 +113,16 @@ class Approvals:
                 if self.client is None:
                     self.client = Client(self.path, timeout=5)
                 items = self.client.request("pending").get("pending", [])
-            except OSError:
+                live = {p["request"] for p in items}
+            except (OSError, ValueError, ProtocolError, TypeError, KeyError):
+                if self.client is not None:
+                    self.client.close()
                 self.client = None
                 return
-            live = {p["request"] for p in items}
-            for rid in [r for r in self.open if r not in live]:
-                prompt, fut = self.open.pop(rid)
+            self.seen &= live  # only what is still pending; the set never grows without bound
+            with self._open_lock:
+                gone = [self.open.pop(r) for r in list(self.open) if r not in live]
+            for prompt, fut in gone:
                 if fut.cancel():  # unanswered and gone: expired, or decided elsewhere
                     self.ui.decided(prompt, "expired or decided elsewhere")
             for p in items:
@@ -127,7 +132,8 @@ class Approvals:
                 prompt = broker_prompt(p)
                 answer = self.ui.ask(prompt)
                 if isinstance(answer, Future):
-                    self.open[prompt.request] = (prompt, answer)
+                    with self._open_lock:
+                        self.open[prompt.request] = (prompt, answer)
                     answer.add_done_callback(lambda f, pr=prompt: self._answered_later(pr, f))
                     continue
                 if answer is None:
@@ -146,7 +152,8 @@ class Approvals:
             return
 
         def send():
-            self.open.pop(prompt.request, None)
+            with self._open_lock:
+                self.open.pop(prompt.request, None)
             try:
                 c = Client(self.path, timeout=5)
             except OSError as e:
@@ -167,7 +174,7 @@ class Approvals:
         try:
             res = c.request("approve" if ok else "deny", request=prompt.request)
             c.sock.settimeout(5)
-        except OSError as e:
+        except (OSError, ValueError) as e:  # ValueError covers ProtocolError
             self.ui.decided(prompt, "", warning=f"approval not delivered: {e}")
             return False
         if elevated and res.get("error") == "password not confirmed":
@@ -257,7 +264,9 @@ class Session:
 
     def turn(self, text: str) -> str:
         """Send one message and wait for the answer, asking approvals meanwhile.
-        Returns ok | busy | cancelled | lost | error (also passed to `UI.turn_done`)."""
+        Returns ok | busy | cancelled | lost | error (also passed to `UI.turn_done`).
+        Raises Unavailable only before the turn starts; once it runs, `turn_done` always
+        comes, or the front end would stay busy for good."""
         with self._io:
             if self.chat is None:
                 self.connect()
@@ -266,6 +275,15 @@ class Session:
             self.busy = True
             try:
                 status, detail = self._turn(c, text)
+            except Exception as e:  # a bug must not leave the turn open
+                status, detail = "error", f"internal error: {type(e).__name__}: {e}"
+                self.stop_event.set()
+                try:
+                    c.sock.shutdown(socket.SHUT_WR)  # end the turn on the agent too
+                except OSError:
+                    pass
+                c.close()
+                self.chat = None
             finally:
                 self.busy = False
         self.ui.turn_done(status, detail)
@@ -354,7 +372,13 @@ class Session:
             self.ui.note(f"butler: {req.summary}")
             return butler.run(req)
         prompt = Prompt("butler", req.summary, diff=req.diff or "", request=str(ev.get("call", "")))
-        answer = resolve(self.ui.ask(prompt), self.stop_event)
+        # While this card waits, broker requests from a parallel tool call still need theirs.
+        waiting = threading.Event()
+        threading.Thread(target=self._poll_approvals, args=(waiting,), daemon=True).start()
+        try:
+            answer = resolve(self.ui.ask(prompt), self.stop_event)
+        finally:
+            waiting.set()
         if answer is None:
             self.ui.decided(prompt, "not answered (stopped)")
             return None
@@ -367,6 +391,15 @@ class Session:
             res = {"status": "failed", "error": str(e)}
         self.ui.decided(prompt, f"{res.get('status')}{': ' + res['error'] if res.get('error') else ''}")
         return res
+
+    def _poll_approvals(self, done: threading.Event) -> None:
+        """Broker approvals every tick until `done`. On the terminal a new question waits
+        for the open one (one input at a time), in the app it shows as its own card."""
+        while not done.wait(self.tick) and not self.stop_event.is_set():
+            try:
+                self.approvals.check()
+            except Exception:  # never take the butler question down with it
+                pass
 
     # --- approve.sock and the owner log, outside turns --------------------------------
     def audit_tail(self, n: int = 50) -> list[dict]:

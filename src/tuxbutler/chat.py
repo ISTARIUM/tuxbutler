@@ -16,7 +16,7 @@ import threading
 
 from . import session
 from .butler import Butler
-from .display import plain_text, tool_line
+from .display import plain_text, strip_controls, tool_line
 from .session import APPROVE_SOCK, CHAT_SOCK, PASSWORD_WAIT, Prompt, Session, Unavailable  # noqa: F401
 
 DIM, BOLD, RESET = ("\033[2m", "\033[1m", "\033[0m") if sys.stdout.isatty() else ("", "", "")
@@ -64,44 +64,48 @@ def elevated_block(p: dict) -> str:
 class Terminal(session.UI):
     """The session's callbacks as terminal output; questions block on input()."""
 
+    # Everything the agent could have written goes through strip_controls before the
+    # terminal sees it: no escape sequence may redraw a question.
     def text(self, text):
-        print(f"\n{plain(text)}", flush=True)
+        print(f"\n{plain(strip_controls(text))}", flush=True)
 
     def tool(self, line):
-        print(f"{DIM}  · {line}{RESET}", flush=True)
+        print(f"{DIM}  · {strip_controls(line)}{RESET}", flush=True)
 
     def error(self, text):
-        print(f"  ! {text}", flush=True)
+        print(f"  ! {strip_controls(text)}", flush=True)
 
     def note(self, text):
-        print(f"{DIM}  · {text}{RESET}", flush=True)
+        print(f"{DIM}  · {strip_controls(text)}{RESET}", flush=True)
 
     def ask(self, prompt: Prompt) -> bool:
         with ASK:
             if prompt.kind == "elevated":
+                # Verbatim: the broker only accepts printable text for command and reason.
                 print(elevated_block({"args": {"command": prompt.command}, "reason": prompt.reason}))
             elif prompt.kind == "butler":
-                print(f"\n{BOLD}Approval needed (your account):{RESET} {prompt.title}")
+                print(f"\n{BOLD}Approval needed (your account):{RESET} {strip_controls(prompt.title)}")
                 if prompt.diff:
-                    print(prompt.diff.rstrip("\n"))
+                    print(strip_controls(prompt.diff).rstrip("\n"))
             else:
-                print(f"\n{BOLD}Approval needed:{RESET} {prompt.title} {prompt.args}")
+                print(f"\n{BOLD}Approval needed:{RESET} {strip_controls(prompt.title)} "
+                      f"{strip_controls(prompt.args)}")
             answer = input(rl_prompt(f"{BOLD}Allow this? [y/N] {RESET}")).strip().lower()
         return answer in YES
 
     def decided(self, prompt, result, warning=""):
         if result:
-            print(f"{DIM}  → {result}{RESET}", flush=True)
+            print(f"{DIM}  → {strip_controls(result)}{RESET}", flush=True)
         if warning:
-            print(f"  ! {warning}", flush=True)
+            print(f"  ! {strip_controls(warning)}", flush=True)
 
     def turn_done(self, status, detail=""):
         if status == "cancelled":
             print("\n(cancelled)")
         elif status == "lost":
-            print(f"  ! connection lost: {detail}")
+            print(f"  ! connection lost: {strip_controls(detail)}")
         elif status in ("busy", "error"):
-            print(f"  ! {detail}")
+            print(f"  ! {strip_controls(detail)}")
 
 
 TERMINAL = Terminal()

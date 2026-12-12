@@ -8,6 +8,8 @@ import re
 import stat
 import sys
 
+import pytest
+
 from conftest import APPROVER_GID, FakePolicy, FakeRunner
 
 from tuxbutler import agentd, tools
@@ -247,6 +249,8 @@ def out(o): print(json.dumps(o), flush=True)
 out({"type": "system", "subtype": "init", "session_id": "abc"})
 if prompt == "crash":
     print("boom", file=sys.stderr); sys.exit(3)
+if prompt == "noisy":  # more than a pipe buffer on stderr before the answer
+    sys.stderr.write("x" * 300000); sys.stderr.flush()
 out({"type": "assistant", "message": {"content": [
     {"type": "tool_use", "name": "mcp__tuxbutler__disk_usage", "input": {}},
     {"type": "text", "text": "Plenty of space."}]}})
@@ -292,6 +296,69 @@ def test_claude_turn_errors_reach_the_user(tmp_path):
     assert events[-1] == {"event": "error", "text": "Not logged in"}
     _, events = _turn(b, "crash")
     assert events[-1]["event"] == "error" and "exit 3" in events[-1]["text"] and "boom" in events[-1]["text"]
+
+
+def test_claude_stderr_is_drained_while_stdout_runs(tmp_path):
+    b = fake_claude(tmp_path)
+    events = []
+
+    async def emit(ev):
+        events.append(ev)
+
+    async def go():
+        return await asyncio.wait_for(b.turn("noisy", None, emit), 10)  # hangs if stderr waits
+    assert asyncio.run(go()) == "abc"
+    assert {"event": "text", "text": "Plenty of space."} in events
+
+
+def test_kill_escalates_to_sigkill(tmp_path):
+    import signal
+
+    async def go():
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, "-c", "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                                  "print('ready', flush=True); time.sleep(30)",
+            stdout=asyncio.subprocess.PIPE, start_new_session=True)
+        await proc.stdout.readline()
+        agentd._kill(proc, grace=0.2)
+        return await asyncio.wait_for(proc.wait(), 5)
+    assert asyncio.run(go()) == -signal.SIGKILL
+
+
+@pytest.mark.parametrize("line,held", [
+    (b'{"id":2,"type":"chat","text":"next"}\n', True),
+    (b'{"id":3,"type":"butler_result","call":"c1","result":{"status":"ok"}}\n', False)])
+def test_line_read_as_the_turn_ends_is_not_lost(tmp_path, line, held):
+    from tuxbutler.peer import Peer
+
+    async def go():
+        loop = asyncio.get_running_loop()
+        turn_end, line_in = loop.create_future(), loop.create_future()
+
+        class Backend(FakeBackend):
+            async def turn(self, text, session, emit):
+                await turn_end
+                return "s1"
+
+        class Reader:
+            async def readline(self):
+                return await line_in
+
+        async def send(msg):
+            pass
+
+        agent = Agent(Backend(), Approver(ME + 1, APPROVER_GID), str(tmp_path))
+        lines = agentd._Lines(Reader())
+
+        def both():  # one callback: both finish in the same wake-up of the turn loop
+            turn_end.set_result(None)
+            line_in.set_result(line)
+        loop.call_later(0.05, both)
+        res = await agent._turn(Peer(1, ME, ME), 1, "hi", lines, send)
+        return res, lines.held
+    res, kept = asyncio.run(go())
+    assert res == {"type": "result", "status": "ok"}
+    assert kept == ([line] if held else [])
 
 
 def test_claude_status(tmp_path):

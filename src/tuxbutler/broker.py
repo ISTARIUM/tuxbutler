@@ -42,16 +42,34 @@ CAGE_RUNTIME = 600
 # holds approve.sock: root in the cage would pass the approver check there.
 CAGE_INACCESSIBLE = ("/media", "/mnt", "/run/media", "/sys/firmware", "/etc/tuxbutler",
                      "/var/lib/tuxbutler-broker", "/run/dbus/system_bus_socket",
-                     "/run/systemd/private", "/etc/shadow", "/etc/gshadow", "/run/tuxbutler")
+                     "/run/systemd/private", "/etc/shadow", "/etc/gshadow", "/run/tuxbutler",
+                     # Container and snap daemons run anything as root outside the cage.
+                     "/run/snapd.socket", "/run/snapd-snap.socket", "/run/docker.sock",
+                     "/run/containerd", "/run/libvirt", "/var/snap/lxd/common/lxd/unix.socket")
 # Visible but not writable: the ESP, tuxbutler's code, units, policies, accounts, audit.
 CAGE_READONLY = ("/boot/efi", "/usr/lib/tuxbutler", "/etc/apparmor.d", "/etc/systemd/system",
                  "/var/log/tuxbutler", "/etc/polkit-1", "/etc/sudoers", "/etc/sudoers.d",
-                 "/etc/passwd", "/etc/group", "/etc/audit")
-CAGE_SYSCALLS_DENIED = "@mount @module @clock @reboot @swap @raw-io @cpu-emulation @obsolete"
+                 "/etc/passwd", "/etc/group", "/etc/audit",
+                 # The second factor's own files (polkit actions, pkcheck) and the hooks that
+                 # run later in the owner's session or outside the cage: loader, PAM, session
+                 # and shell startup, unit dirs, cron.
+                 "/usr/share/polkit-1", "/usr/bin/pkcheck", "/etc/ld.so.preload",
+                 "/etc/ld.so.conf.d", "/etc/pam.d", "/etc/xdg/autostart", "/etc/profile.d",
+                 "/etc/bash.bashrc", "/etc/X11/Xsession.d", "/etc/systemd/user",
+                 "/usr/lib/systemd/system", "/usr/lib/systemd/user", "/run/systemd/system",
+                 "/etc/cron.d", "/etc/crontab", "/var/spool/cron")
+# open_by_handle_at opens files by handle past ProtectHome ("shocker"); bpf/perf read the
+# memory of the owner's processes; kexec swaps the kernel.
+CAGE_SYSCALLS_DENIED = ("@mount @module @clock @reboot @swap @raw-io @cpu-emulation @obsolete "
+                        "open_by_handle_at name_to_handle_at bpf perf_event_open "
+                        "kexec_load kexec_file_load")
 # CAP_SYS_PTRACE: without it root in the cage fails the ptrace check against PID 1 and the
 # owner's processes, so /proc/<pid>/root (the real mount namespace with /home) stays shut.
+# CAP_DAC_READ_SEARCH: open_by_handle_at past ProtectHome. CAP_BPF/CAP_PERFMON: reading
+# the owner's memory through bpf or perf.
 CAGE_CAPS_DROPPED = ("CAP_SYS_ADMIN CAP_SYS_MODULE CAP_SYS_TIME CAP_SYS_RAWIO CAP_SYS_BOOT "
-                     "CAP_MAC_ADMIN CAP_MAC_OVERRIDE CAP_LINUX_IMMUTABLE CAP_SYS_PTRACE")
+                     "CAP_MAC_ADMIN CAP_MAC_OVERRIDE CAP_LINUX_IMMUTABLE CAP_SYS_PTRACE "
+                     "CAP_DAC_READ_SEARCH CAP_BPF CAP_PERFMON")
 
 
 def cage_argv(rid: str, command: str) -> list[str]:
@@ -63,6 +81,7 @@ def cage_argv(rid: str, command: str) -> list[str]:
     props = [
         f"RuntimeMaxSec={CAGE_RUNTIME}",
         "ProtectHome=yes",
+        "PrivateTmp=yes",
         "InaccessiblePaths=" + " ".join(f"-{p}" for p in CAGE_INACCESSIBLE),
         "ReadOnlyPaths=" + " ".join(f"-{p}" for p in CAGE_READONLY),
         "DevicePolicy=closed",
@@ -105,8 +124,8 @@ class Authorizer:
     approver's desktop session. Anything but pkcheck's exit 0 counts as no."""
 
     def check(self, pid: int, uid: int, start: int | None = None) -> tuple[bool, str]:
-        if start is None:
-            start = proc_start_time(pid)
+        # Only the start time taken at connect names the approver; a later lookup could
+        # already see a reused pid.
         if start is None:
             return False, "approver process gone"
         argv = [PKCHECK, "--action-id", POLKIT_ACTION, "--process", f"{pid},{start},{uid}",
@@ -391,6 +410,9 @@ class Broker:
             return self.decide(peer, rid, approve)
         if p.decision.done():
             return {"status": "unknown", "request": rid}
+        if peer_start is None:
+            # Start time unknown at connect: polkit could not be pinned to this process.
+            return {"status": "error", "request": rid, "error": "approver process unknown"}
         if p.authorizing:
             return {"status": "waiting", "request": rid, "error": "password check already running"}
         p.authorizing = True

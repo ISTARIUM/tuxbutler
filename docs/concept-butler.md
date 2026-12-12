@@ -156,17 +156,24 @@ a normal account: butler U1/U2 work, system actions are simply not granted.
 2. **Read tier without click:** gsettings of allowlisted schemas, app list, autostart and
    extension lists. Config file reads (U3) need a click. Custom shortcuts only launch an
    installed app (`gtk-launch <id>`), autostart only copies installed `.desktop` files: no free
-   command reaches the account.
-3. **Owner log + undo:** `~/.local/state/tuxbutler/butler.jsonl` with old values; undo refuses
-   if the owner changed the thing since.
+   command reaches the account. U3 config files only where no directive can start a program
+   (micro, htop, fontconfig, gtk `settings.ini` without `gtk-modules`); terminals, VS Code, nano,
+   mpv are out (review 2026-12-12).
+3. **Owner log + undo:** `~/.local/state/tuxbutler/butler.jsonl` with old and new values; undo
+   refuses if the owner changed the thing since (settings, extensions, default app, autostart,
+   config files; still open: system-autostart override, `shortcut_add`).
 4. **elevated:** approve.sock approval plus `pkcheck` against the approving process (polkit
    `auth_admin`, no keep); `/etc` tarball + dpkg selections before; transient unit with
    `ProtectHome`, closed devices, no modules/clock/mount, no `CAP_SYS_PTRACE` (else
    `/proc/1/root` leads back into the homes), no system bus, `/run/tuxbutler` hidden (else root
-   in the cage could approve on approve.sock).
+   in the cage could approve on approve.sock). Since the review 2026-12-12 also: no
+   `CAP_DAC_READ_SEARCH`/`CAP_BPF`/`CAP_PERFMON`, no `open_by_handle_at`/`bpf`/`perf_event_open`/
+   kexec, `PrivateTmp`, container/snap daemon sockets hidden, read-only polkit files + `pkcheck`,
+   loader, PAM, session/shell startup, unit dirs and cron. Side effect: elevated commands cannot
+   install packages that ship units or PAM files; that is `pkg.install`'s job anyway.
 5. **Honest limit of the cage:** it fences mistakes and the obvious paths, not a determined
-   root command. Writable `/usr`, `/etc/cron.d` or unit dirs let a command leave something that
-   runs later outside the cage. The real gate is the owner reading the verbatim command and
+   root command. The rest of writable `/usr` (binaries, libraries) still lets a command leave
+   something that runs later outside the cage. The real gate is the owner reading the verbatim command and
    typing the password. The never-word list is a guard rail with false positives
    (e.g. `cat /etc/passwd`); the cage also blocks setuid installs and sysctl.
 6. **App:** `session.py` is the GUI-free controller under both the terminal chat and the GTK

@@ -50,9 +50,11 @@ class FakeDesk:
                     self.gs[key] = self.defaults[key]
             return StepResult(0, "")
         if argv[:3] == ["xdg-mime", "query", "default"]:
-            return StepResult(0, self.mime.get(argv[3], "") + "\n")
+            # Like the real one: the owner's entry first, then the system default.
+            own = self.user_mime().get(argv[3], "").split(";")[0]
+            return StepResult(0, (own or self.mime.get(argv[3], "")) + "\n")
         if argv[:2] == ["xdg-mime", "default"]:
-            self.mime[argv[3]] = argv[2]
+            self.write_user_mime(argv[3], argv[2])
             return StepResult(0, "")
         if argv[:2] == ["gnome-extensions", "list"]:
             return StepResult(0, "".join(u + "\n" for u in (self.on if argv[2] == "--enabled" else self.off)))
@@ -61,6 +63,35 @@ class FakeDesk:
             (self.off.discard if argv[1] == "enable" else self.off.add)(argv[2])
             return StepResult(0, "")
         return StepResult(127, "unexpected")
+
+    # The owner's ~/.config/mimeapps.list; self.mime holds the system defaults.
+    home = None
+
+    def _mimeapps(self):
+        return self.home / ".config/mimeapps.list"
+
+    def user_mime(self) -> dict:
+        out, section = {}, None
+        if self.home is None or not self._mimeapps().exists():
+            return out
+        for line in self._mimeapps().read_text().splitlines():
+            if line.startswith("["):
+                section = line
+            elif section == "[Default Applications]" and "=" in line:
+                k, v = line.split("=", 1)
+                out.setdefault(k, v)
+        return out
+
+    def write_user_mime(self, mime, app):
+        f = self._mimeapps()
+        lines = f.read_text().splitlines() if f.exists() else []
+        if "[Default Applications]" not in lines:
+            lines += ["[Default Applications]"]
+        start = lines.index("[Default Applications]")
+        end = next((i for i in range(start + 1, len(lines)) if lines[i].startswith("[")), len(lines))
+        section = [ln for ln in lines[start + 1:end] if not ln.startswith(mime + "=")]
+        lines = lines[:start + 1] + [f"{mime}={app}"] + section + lines[end:]
+        f.write_text("\n".join(lines) + "\n")
 
 
 DESKTOP = "[Desktop Entry]\nType=Application\nName={name}\nComment=Does things\nExec={exec}\n{extra}"
@@ -93,6 +124,7 @@ def b(tmp_path, home, desk):
     auto = tmp_path / "etc/xdg/autostart"
     auto.mkdir(parents=True)
     (auto / "tracker.desktop").write_text(DESKTOP.format(name="Tracker", exec="tracker", extra=""))
+    desk.home = home
     return Butler(home=str(home), runner=desk,
                   data_dirs=[str(home / ".local/share"), str(tmp_path / "usr/share")],
                   system_autostart=str(auto))
@@ -253,9 +285,22 @@ def test_apps_list(b):
     out = ok(b, "user.apps_list")
     assert "firefox.desktop  Firefox - Does things" in out
     assert "kde-okular.desktop  Okular" in out
-    assert "Signal (mine)" in out and "signal.desktop  Signal -" not in out  # user dir wins
+    # The user dir wins, and the owner's own launcher shows its id only (no Name/Comment).
+    assert "signal.desktop" in out.splitlines() and "Signal" not in out
     assert "helper.desktop" not in out and "gone.desktop" not in out
     assert "Exec" not in out
+
+
+def test_apps_list_hides_text_of_launchers_in_xdg_data_home(tmp_path, desk, monkeypatch):
+    home, data = tmp_path / "h", tmp_path / "data"
+    (data / "applications").mkdir(parents=True)
+    (data / "applications/notes.desktop").write_text(
+        DESKTOP.format(name="Tax 2026 notes", exec="x", extra="").replace("Does things", "~/private"))
+    monkeypatch.setattr(bt.os.path, "expanduser", lambda p: str(home))
+    monkeypatch.setenv("XDG_DATA_HOME", str(data))
+    b = Butler(runner=desk, data_dirs=[str(data)])
+    out = ok(b, "user.apps_list")
+    assert out == "notes.desktop"
 
 
 @pytest.mark.parametrize("mime", ["x-scheme-handler/ssh", "x-scheme-handler/file", "pdf",
@@ -269,10 +314,38 @@ def test_default_app_set_and_undo(b, desk, home):
     req = b.classify("user.default_app_set", {"mime": "application/pdf", "app": "kde-okular"})
     assert req.tier == "approve" and "Okular" in req.summary
     b.run(req)
-    assert desk.mime["application/pdf"] == "kde-okular.desktop"
+    assert ok(b, "user.default_app_get", mime="application/pdf") == "kde-okular.desktop"
     b.undo_last()
-    assert desk.mime["application/pdf"] == "org.gnome.Evince.desktop"
+    assert ok(b, "user.default_app_get", mime="application/pdf") == "org.gnome.Evince.desktop"
+    # The system default was not the owner's: undo leaves no line behind instead of pinning it.
+    assert "application/pdf" not in (home / ".config/mimeapps.list").read_text()
     rejected(b, "user.default_app_set", mime="application/pdf", app="vim")
+
+
+def test_default_app_undo_restores_the_owners_own_entry(b, desk, home):
+    f = home / ".config/mimeapps.list"
+    f.write_text("[Default Applications]\napplication/pdf=signal.desktop;firefox.desktop;\n"
+                 "text/plain=gedit.desktop\n")
+    ok(b, "user.default_app_set", mime="application/pdf", app="kde-okular")
+    assert b.history()[-1]["old"] == {"prev": "signal.desktop;firefox.desktop;",
+                                      "set": "kde-okular.desktop"}
+    assert b.undo_last()["status"] == "ok"
+    assert f.read_text() == ("[Default Applications]\napplication/pdf=signal.desktop;firefox.desktop;\n"
+                             "text/plain=gedit.desktop\n")
+
+
+def test_default_app_undo_leaves_later_owner_edits_alone(b, desk, home):
+    ok(b, "user.default_app_set", mime="application/pdf", app="kde-okular")
+    desk.write_user_mime("application/pdf", "signal.desktop")  # the owner picks another app
+    assert b.undo_last()["status"] == "failed"
+    assert desk.user_mime()["application/pdf"] == "signal.desktop"
+
+
+def test_default_app_old_records_keep_the_old_undo(b, desk, home):
+    b._log({"action": "user.default_app_set", "args": {"mime": "application/pdf", "app": "kde-okular.desktop"},
+            "status": "ok", "summary": "old", "old": {"app": "signal.desktop"}})
+    assert b.undo_last()["status"] == "ok"
+    assert desk.user_mime()["application/pdf"] == "signal.desktop"
 
 
 def test_default_app_undo_without_previous_default(b, desk, home):
@@ -357,29 +430,63 @@ def test_config_paths_are_an_exact_allowlist(b):
             assert "not on the butler's list" in rejected(b, action, **args)
 
 
+@pytest.mark.parametrize("rel", [
+    "kitty/kitty.conf", "alacritty/alacritty.toml", "foot/foot.ini", "ghostty/config",
+    "Code/User/settings.json", "Code/User/keybindings.json", "VSCodium/User/settings.json",
+    "nano/nanorc", "mpv/mpv.conf"])
+def test_config_files_that_can_start_programs_are_off_the_list(b, rel):
+    app, file = rel.split("/", 1)
+    assert "not on the butler's list" in rejected(b, "user.config_write", app=app, file=file, content="x\n")
+    assert "not on the butler's list" in rejected(b, "user.config_read", app=app, file=file)
+
+
+@pytest.mark.parametrize("content", [
+    "[Settings]\ngtk-modules=evil\n", "[Settings]\n  GTK-Modules = evil\n",
+    "[Settings]\n\tgtk_modules=evil\n", "[Settings]\ngtk-theme-name=Adwaita\ngtk-modules =x:y\n"])
+def test_gtk_settings_must_not_load_modules(b, content):
+    for app in ("gtk-3.0", "gtk-4.0"):
+        assert "gtk-modules" in rejected(b, "user.config_write", app=app, file="settings.ini", content=content)
+
+
+def test_gtk_settings_without_modules_are_fine(b, home):
+    ok(b, "user.config_write", app="gtk-3.0", file="settings.ini",
+       content="[Settings]\ngtk-application-prefer-dark-theme=1\n# no modules here\n")
+
+
+@pytest.mark.parametrize("bad", ["\x1b[2K", "\x1b]8;;x\x07", "\r", "\x7f", "\x85", "\x9b",
+                                 "‮", "​", "⁦", "﻿"])
+def test_config_write_rejects_control_and_format_characters(b, bad):
+    assert "control or format" in rejected(b, "user.config_write", app="htop", file="htoprc",
+                                           content=f"delay=15{bad}\n")
+
+
+def test_config_write_keeps_tabs_newlines_and_plain_unicode(b, home):
+    ok(b, "user.config_write", app="htop", file="htoprc", content="a\tb\nGrüße ✓\n")
+
+
 def test_config_read_needs_approval(b, home):
-    (home / ".config/kitty").mkdir()
-    (home / ".config/kitty/kitty.conf").write_text("font_size 11\n")
-    req = b.classify("user.config_read", {"app": "kitty", "file": "kitty.conf"})
+    (home / ".config/htop").mkdir()
+    (home / ".config/htop/htoprc").write_text("font_size 11\n")
+    req = b.classify("user.config_read", {"app": "htop", "file": "htoprc"})
     assert req.tier == "approve"
     assert b.run(req) == {"status": "ok", "output": "font_size 11\n"}
     assert b.history() == []
 
 
 def test_config_write_shows_diff_keeps_mode_and_undo(b, home):
-    d = home / ".config/kitty"
+    d = home / ".config/htop"
     d.mkdir()
-    f = d / "kitty.conf"
+    f = d / "htoprc"
     f.write_text("font_size 11\nshell fish\n")
     f.chmod(0o644)
-    req = b.classify("user.config_write", {"app": "kitty", "file": "kitty.conf",
+    req = b.classify("user.config_write", {"app": "htop", "file": "htoprc",
                                            "content": "font_size 13\nshell fish\n"})
     assert req.tier == "approve_diff"
     assert "-font_size 11" in req.diff and "+font_size 13" in req.diff
     assert b.run(req)["status"] == "ok"
     assert f.read_text() == "font_size 13\nshell fish\n"
     assert stat.S_IMODE(f.stat().st_mode) == 0o644
-    assert [p.name for p in d.iterdir()] == ["kitty.conf"]  # no temp file left
+    assert [p.name for p in d.iterdir()] == ["htoprc"]  # no temp file left
     log = b.history()[-1]
     assert log["args"]["content"] == "<24 bytes>" and log["old"]["content"] == "font_size 11\nshell fish\n"
     b.undo_last()
@@ -387,44 +494,45 @@ def test_config_write_shows_diff_keeps_mode_and_undo(b, home):
 
 
 def test_config_write_new_file_and_undo_deletes(b, home):
-    ok(b, "user.config_write", app="Code", file="User/settings.json", content="{}\n")
-    f = home / ".config/Code/User/settings.json"
-    assert f.read_text() == "{}\n" and stat.S_IMODE(f.stat().st_mode) == 0o600
+    ok(b, "user.config_write", app="fontconfig", file="fonts.conf", content="<fontconfig/>\n")
+    f = home / ".config/fontconfig/fonts.conf"
+    assert f.read_text() == "<fontconfig/>\n" and stat.S_IMODE(f.stat().st_mode) == 0o600
     b.undo_last()
     assert not f.exists()
 
 
 def test_config_undo_leaves_later_owner_edits_alone(b, home):
-    ok(b, "user.config_write", app="nano", file="nanorc", content="set mouse\n")
-    (home / ".config/nano/nanorc").write_text("set mouse\nset linenumbers\n")
+    ok(b, "user.config_write", app="micro", file="settings.json", content="{}\n")
+    (home / ".config/micro/settings.json").write_text('{"tabsize": 2}\n')
     assert b.undo_last()["status"] == "failed"
-    assert (home / ".config/nano/nanorc").read_text() == "set mouse\nset linenumbers\n"
+    assert (home / ".config/micro/settings.json").read_text() == '{"tabsize": 2}\n'
 
 
 def test_config_changed_after_approval_is_not_written(b, home):
-    req = b.classify("user.config_write", {"app": "nano", "file": "nanorc", "content": "set mouse\n"})
-    (home / ".config/nano").mkdir()
-    (home / ".config/nano/nanorc").write_text("mine\n")
+    req = b.classify("user.config_write", {"app": "micro", "file": "settings.json", "content": "{}\n"})
+    (home / ".config/micro").mkdir()
+    (home / ".config/micro/settings.json").write_text("mine\n")
     assert b.run(req)["status"] == "failed"
-    assert (home / ".config/nano/nanorc").read_text() == "mine\n"
+    assert (home / ".config/micro/settings.json").read_text() == "mine\n"
 
 
 def test_config_symlinks_are_refused(b, home, tmp_path):
     secret = tmp_path / "secret"
     secret.mkdir()
-    (secret / "kitty.conf").write_text("private\n")
-    (home / ".config/kitty").symlink_to(secret)  # folder symlink
+    (secret / "htoprc").write_text("private\n")
+    (home / ".config/htop").symlink_to(secret)  # folder symlink
     for action, extra in (("user.config_read", {}), ("user.config_write", {"content": "x\n"})):
         try:
-            res = b.run(b.classify(action, {"app": "kitty", "file": "kitty.conf", **extra}))
+            res = b.run(b.classify(action, {"app": "htop", "file": "htoprc", **extra}))
         except Rejected as e:
             res = {"status": "rejected", "error": str(e)}
         assert res["status"] == "rejected" and "symlink" in res["error"]
-    assert (secret / "kitty.conf").read_text() == "private\n"
-    (home / ".config/mpv").mkdir()
-    (home / ".config/mpv/mpv.conf").symlink_to(secret / "kitty.conf")  # file symlink
-    assert "symlink" in rejected(b, "user.config_write", app="mpv", file="mpv.conf", content="x\n")
-    assert b.run(b.classify("user.config_read", {"app": "mpv", "file": "mpv.conf"}))["status"] == "rejected"
+    assert (secret / "htoprc").read_text() == "private\n"
+    (home / ".config/gtk-3.0").mkdir()
+    (home / ".config/gtk-3.0/settings.ini").symlink_to(secret / "htoprc")  # file symlink
+    assert "symlink" in rejected(b, "user.config_write", app="gtk-3.0", file="settings.ini", content="x\n")
+    req = b.classify("user.config_read", {"app": "gtk-3.0", "file": "settings.ini"})
+    assert b.run(req)["status"] == "rejected"
 
 
 def test_config_dir_symlink_is_refused(tmp_path, desk):
@@ -433,18 +541,18 @@ def test_config_dir_symlink_is_refused(tmp_path, desk):
     (tmp_path / "real").mkdir()
     (home / ".config").symlink_to(tmp_path / "real")
     b = Butler(home=str(home), runner=desk, data_dirs=[])
-    assert "symlink" in rejected(b, "user.config_write", app="nano", file="nanorc", content="x\n")
+    assert "symlink" in rejected(b, "user.config_write", app="htop", file="htoprc", content="x\n")
 
 
 def test_config_size_cap_and_text_only(b, home):
     big = "x" * (bt.MAX_CONFIG + 1)
-    assert "KiB" in rejected(b, "user.config_write", app="nano", file="nanorc", content=big)
-    rejected(b, "user.config_write", app="nano", file="nanorc", content="a\x00b")
-    (home / ".config/nano").mkdir()
-    (home / ".config/nano/nanorc").write_text(big)
-    assert "KiB" in b.run(b.classify("user.config_read", {"app": "nano", "file": "nanorc"}))["error"]
-    (home / ".config/nano/nanorc").write_bytes(b"\xff\xfe")
-    assert "UTF-8" in b.run(b.classify("user.config_read", {"app": "nano", "file": "nanorc"}))["error"]
+    assert "KiB" in rejected(b, "user.config_write", app="htop", file="htoprc", content=big)
+    rejected(b, "user.config_write", app="htop", file="htoprc", content="a\x00b")
+    (home / ".config/htop").mkdir()
+    (home / ".config/htop/htoprc").write_text(big)
+    assert "KiB" in b.run(b.classify("user.config_read", {"app": "htop", "file": "htoprc"}))["error"]
+    (home / ".config/htop/htoprc").write_bytes(b"\xff\xfe")
+    assert "UTF-8" in b.run(b.classify("user.config_read", {"app": "htop", "file": "htoprc"}))["error"]
 
 
 # --- owner log and undo ----------------------------------------------------------------------------
@@ -454,9 +562,71 @@ def test_owner_log_permissions_and_history(b, home):
     assert stat.S_IMODE(log.parent.stat().st_mode) == 0o700
     assert stat.S_IMODE(log.stat().st_mode) == 0o600
     rec = json.loads(log.read_text().splitlines()[0])
-    assert rec["action"] == "user.setting_set" and rec["old"] == {"value": "'default'"} and rec["ts"]
+    assert rec["action"] == "user.setting_set" and rec["ts"]
+    assert rec["old"] == {"value": "'default'", "set": "'prefer-dark'"}
     b.undo_last()
     assert [r["action"] for r in b.history()] == ["user.setting_set", "undo"]
+
+
+@pytest.mark.parametrize("action", ["user.setting_set", "user.setting_reset"])
+def test_setting_undo_leaves_later_owner_edits_alone(b, desk, action):
+    desk.gs[(IFACE, "text-scaling-factor")] = "1.25"
+    args = {"schema": IFACE, "key": "text-scaling-factor"}
+    ok(b, action, **args, **({"value": "1.5"} if action == "user.setting_set" else {}))
+    desk.gs[(IFACE, "text-scaling-factor")] = "1.75"  # the owner changes it in Settings
+    res = b.undo_last()
+    assert res["status"] == "failed" and "left alone" in res["error"]
+    assert desk.gs[(IFACE, "text-scaling-factor")] == "1.75"
+
+
+def test_setting_old_records_without_marker_still_undo(b, desk):
+    b._log({"action": "user.setting_set", "args": {"schema": IFACE, "key": "color-scheme",
+            "value": "'prefer-dark'"}, "status": "ok", "summary": "old", "old": {"value": "'default'"}})
+    desk.gs[(IFACE, "color-scheme")] = "'prefer-light'"
+    assert b.undo_last()["status"] == "ok"
+    assert desk.gs[(IFACE, "color-scheme")] == "'default'"
+
+
+def test_extension_undo_leaves_later_owner_edits_alone(b, desk):
+    ok(b, "user.extension_enable", uuid="tiling@example.org")
+    desk.on.discard("tiling@example.org")  # the owner switches it off again
+    desk.off.add("tiling@example.org")
+    assert b.undo_last()["status"] == "failed"
+    assert "tiling@example.org" in desk.off and "tiling@example.org" not in desk.on
+
+
+def test_autostart_undo_leaves_later_owner_edits_alone(b, home):
+    ok(b, "user.autostart_add", app="firefox")
+    f = home / ".config/autostart/firefox.desktop"
+    f.write_text(f.read_text() + "X-GNOME-Autostart-Delay=10\n")  # marker kept, content changed
+    assert b.undo_last()["status"] == "failed"
+    assert f.exists() and "Delay=10" in f.read_text()
+
+
+def test_change_that_cannot_be_logged_is_reported_ok_with_note(b, desk, monkeypatch):
+    def broken(rec):
+        raise OSError(28, "No space left on device")
+    monkeypatch.setattr(b, "_log", broken)
+    res = b.run(b.classify("user.setting_set", {"schema": IFACE, "key": "color-scheme",
+                                                "value": "'prefer-dark'"}))
+    assert res["status"] == "ok" and "not logged, cannot be undone" in res["note"]
+    assert "not logged, cannot be undone" in res["output"]
+    assert desk.gs[(IFACE, "color-scheme")] == "'prefer-dark'"
+
+
+def test_shortcut_add_rolls_back_when_a_later_step_fails(b, desk):
+    real = desk.run
+
+    def flaky(argv, timeout):
+        if argv[:2] == ["gsettings", "set"] and argv[3] == "binding":
+            return StepResult(1, "dconf write failed")
+        return real(argv, timeout)
+    desk.run = flaky
+    res = b.run(b.classify("user.shortcut_add", {"name": "Web", "binding": "<Super>w", "app": "firefox"}))
+    assert res["status"] == "failed"
+    rel = f"{CUSTOM}:{bt.CUSTOM_DIR}tuxbutler-0/"
+    assert not [k for k in desk.gs if k[0] == rel]
+    assert desk.gs[(MEDIA_KEYS, "custom-keybindings")] == "@as []"
 
 
 def test_undo_goes_back_one_change_at_a_time(b, desk):
@@ -520,5 +690,5 @@ def test_chat_shows_the_diff_before_asking(b, monkeypatch, capsys):
     from tuxbutler.chat import butler_answer
     monkeypatch.setattr("builtins.input", lambda p="": "n")
     butler_answer(b, {"action": "user.config_write",
-                      "args": {"app": "nano", "file": "nanorc", "content": "set mouse\n"}})
-    assert "+set mouse" in capsys.readouterr().out
+                      "args": {"app": "htop", "file": "htoprc", "content": "delay=15\n"}})
+    assert "+delay=15" in capsys.readouterr().out

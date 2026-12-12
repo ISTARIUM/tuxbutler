@@ -61,6 +61,50 @@ def test_elevated_cannot_reach_home_via_proc_root(home_probe):
     assert r.returncode != 0 and SECRET not in r.stdout
 
 
+def _root_daemon_pid() -> int | None:
+    r = subprocess.run(["systemctl", "show", "-p", "MainPID", "--value", "systemd-journald"],
+                       capture_output=True, text=True, timeout=30)
+    pid = r.stdout.strip()
+    return int(pid) if pid.isdigit() and pid != "0" else None
+
+
+def test_elevated_cannot_reach_home_via_root_daemon(home_probe):
+    # Same door as PID 1, through any other root process outside the cage.
+    pid = _root_daemon_pid()
+    if pid is None:
+        pytest.skip("systemd-journald not running")
+    assert SECRET in Path(f"/proc/{pid}/root{home_probe}").read_text()  # control
+    r = caged(f"cat /proc/{pid}/root{home_probe}")
+    assert r.returncode != 0 and SECRET not in r.stdout
+    r = caged(f"ls -A /proc/{pid}/root/home")
+    assert PROBE_DIR.name not in r.stdout
+
+
+@pytest.mark.parametrize("target", ["/usr/share/polkit-1/actions", "/etc/xdg/autostart"])
+def test_elevated_cannot_write_second_factor_or_session_hooks(target):
+    if not os.path.isdir(target):
+        pytest.skip(f"{target} missing")
+    probe = Path(target) / f".tuxbutler-elevated-probe-{secrets.token_hex(4)}"
+    try:
+        r = caged(f"touch {probe}")
+        assert r.returncode != 0 and not probe.exists()
+    finally:
+        probe.unlink(missing_ok=True)
+
+
+def test_elevated_tmp_is_private():
+    host = Path(f"/tmp/.tuxbutler-elevated-probe-{secrets.token_hex(4)}")
+    inner = Path(f"/tmp/.tuxbutler-elevated-probe-{secrets.token_hex(4)}")
+    try:
+        host.write_text(SECRET)
+        r = caged(f"cat {host}; touch {inner}")
+        assert SECRET not in r.stdout
+        assert not inner.exists()
+    finally:
+        host.unlink(missing_ok=True)
+        inner.unlink(missing_ok=True)
+
+
 def _block_device() -> str | None:
     names = sorted(n for n in os.listdir("/sys/class/block") if _BLOCK.fullmatch(n))
     return f"/dev/{names[0]}" if names else None

@@ -380,6 +380,76 @@ def test_turn_polls_approvals_while_it_runs(socks):
     assert broker.decisions == [("deny", "r1")]
 
 
+def test_turn_always_ends_with_turn_done_even_on_a_bug(socks):
+    agent = FakeAgent([("wait_eof",)])
+    chat, approve = socks(agent=agent)
+    ui = Recorder()
+    s = Session(ui, chat, approve, butler=FakeButler(), tick=0.05)
+
+    def broken():
+        raise RuntimeError("boom")
+    s.approvals.check = broken
+    assert s.turn("hi") == "error"
+    assert ui.log[-1][:2] == ("done", "error") and "boom" in ui.log[-1][2]
+    assert not s.busy and s.chat is None
+    for _ in range(100):  # the agent sees the turn end
+        if agent.eof_seen:
+            break
+        time.sleep(0.02)
+    assert agent.eof_seen
+
+
+def test_approvals_survive_a_garbled_broker_answer(socks):
+    def garbled(f, send):
+        for _line in f:
+            f.write(b"this is not json\n")
+            f.flush()
+    chat, approve = socks(broker=garbled)
+    ui = Recorder([True])
+    s = Session(ui, chat, approve)
+    s.approvals.check()  # no exception
+    assert ui.prompts == [] and s.approvals.client is None
+
+
+def test_seen_requests_are_pruned_to_the_live_set(socks):
+    broker = FakeBroker([PENDING])
+    chat, approve = socks(broker=broker)
+    s = Session(Recorder([None]), chat, approve)
+    s.approvals.check()
+    assert s.approvals.seen == {"r1"}
+    broker.pending = []
+    s.approvals.check()
+    assert s.approvals.seen == set()
+
+
+def test_broker_card_appears_while_a_butler_card_waits(socks):
+    agent = FakeAgent([("butler", {"action": "user.setting_set", "args": {}}), ("result", {"status": "ok"})])
+    broker = FakeBroker([PENDING])
+    chat, approve = socks(agent=agent, broker=broker)
+    butler_card, broker_card = Future(), Future()
+    ui, b = Recorder([butler_card, broker_card]), FakeButler()
+    s = Session(ui, chat, approve, butler=b, tick=0.05)
+    seen_while_waiting = []
+
+    def owner():
+        for _ in range(200):
+            if len(ui.prompts) == 2:
+                break
+            time.sleep(0.02)
+        seen_while_waiting.append([p.kind for p in ui.prompts])
+        set_result(broker_card, False)
+        set_result(butler_card, True)
+    threading.Thread(target=owner, daemon=True).start()
+    assert s.turn("set it") == "ok"
+    assert seen_while_waiting == [["butler", "broker"]]
+    assert b.ran == ["user.setting_set"]
+    for _ in range(100):
+        if broker.decisions:
+            break
+        time.sleep(0.02)
+    assert broker.decisions == [("deny", "r1")]
+
+
 def test_audit_tail_for_the_change_log(socks):
     chat, approve = socks(broker=FakeBroker([]))
     [r] = Session(Recorder(), chat, approve).audit_tail(5)
@@ -418,6 +488,24 @@ def test_link_markup_escapes_everything_and_links_urls():
 def test_plain_text_has_no_ansi_and_no_markdown():
     out = plain_text("## Head\n**bold** and `code`")
     assert out == "Head\nbold and code" and "\033" not in out
+
+
+def test_strip_controls_keeps_newline_and_tab_only():
+    from tuxbutler.display import strip_controls
+    assert strip_controls("a\x1b[2Kb\x9b2Jc\x07d\re\x00f\x7f\tg\nh") == "a[2Kb2Jcdef\tg\nh"
+    assert strip_controls("Grüße ✓") == "Grüße ✓"
+
+
+def test_terminal_strips_controls_from_agent_text_and_diffs(monkeypatch, capsys):
+    from tuxbutler import chat
+    monkeypatch.setattr("builtins.input", lambda p="": "n")
+    chat.TERMINAL.text("hi\x1b[1A\x1b[2Kthere")
+    chat.TERMINAL.tool("shell: ls\x1b]0;x\x07")
+    chat.TERMINAL.ask(Prompt("butler", "Change\x1b[2J it", diff="+a\x1b[1A\n-b\x9b\n"))
+    out = capsys.readouterr().out
+    assert "\x1b[1A" not in out and "\x1b[2K" not in out and "\x1b]" not in out
+    assert "\x1b[2J" not in out and "\x9b" not in out and "\x07" not in out
+    assert "hi[1A[2Kthere" in out and "+a[1A\n-b" in out
 
 
 def test_tool_line_shapes():

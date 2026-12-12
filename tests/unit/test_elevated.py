@@ -9,10 +9,11 @@ from conftest import AGENT, OWNER, run
 
 from tuxbutler import broker as broker_mod
 from tuxbutler import tools
-from tuxbutler.actions import ACTIONS, elevated_refused
+from tuxbutler.actions import ACTIONS, ELEVATED_COMMAND, ELEVATED_REASON, elevated_refused
 from tuxbutler.broker import (Authorizer, ElevatedSnapshotter, SnapshotError, cage_argv,
                               proc_start_time)
 from tuxbutler.chat import elevated_block
+from tuxbutler.validate import ValidationError
 
 CMD = "apt-get install -f\necho $HOME done"
 REASON = "dpkg was interrupted; this finishes the half-done install."
@@ -42,7 +43,8 @@ def records(audit, rid):
     return [r for r in audit.tail(500) if r["rid"] == rid]
 
 
-def _flow(make_broker, *, auth_ok=True, approve=True, snap=None, peer=OWNER, cmd=CMD):
+def _flow(make_broker, *, auth_ok=True, approve=True, snap=None, peer=OWNER, cmd=CMD,
+          peer_start=4711):
     auth, snap = FakeAuth(auth_ok), snap or FakeSnap()
 
     async def go():
@@ -51,7 +53,7 @@ def _flow(make_broker, *, auth_ok=True, approve=True, snap=None, peer=OWNER, cmd
         while not b.pending:
             await asyncio.sleep(0.01)
         [p] = b.list_pending()
-        decision = await b.decide_async(peer, p["request"], approve, peer_start=4711)
+        decision = await b.decide_async(peer, p["request"], approve, peer_start=peer_start)
         if decision["status"] not in ("approved", "denied"):
             b.decide(OWNER, p["request"], False)
         return p, decision, await asyncio.wait_for(task, 5)
@@ -99,6 +101,35 @@ def test_invalid_elevated_arguments_rejected(make_broker, runner, args):
     assert res["status"] == "rejected" and runner.calls == []
 
 
+@pytest.mark.parametrize("command,why", [
+    ("ls /tmp ‮#fdm- mr", "format characters"),     # bidi override flips what is read
+    ("ls​ -la", "format characters"),               # zero-width space
+    ("ls⁦ x⁩", "format characters"),           # isolate
+    ("ls\n\n\n\nrm -rf /var/x", "blank lines"),          # pushed below the visible part
+    ("ls\n \n\t\n  \nrm x", "blank lines"),              # whitespace-only lines count as blank
+    ("echo hi" + " " * 9 + "; rm -rf /var/x", "spaces in a row"),  # pushed past the edge
+    ("echo hi\n  ls" + " " * 20 + "x", "spaces in a row"),
+])
+def test_elevated_text_that_hides_part_of_itself_is_rejected(command, why):
+    with pytest.raises(ValidationError, match=why):
+        ELEVATED_COMMAND(command)
+
+
+@pytest.mark.parametrize("command", [
+    "ls\n\n\necho two blank lines are fine",
+    "if true; then\n" + " " * 16 + "echo deep indent\nfi",
+    "\tls\n\t\tls",
+    "echo a" + " " * 8 + "b",
+])
+def test_elevated_text_with_normal_layout_passes(command):
+    assert ELEVATED_COMMAND(command) == command
+
+
+def test_elevated_reason_refuses_format_characters():
+    with pytest.raises(ValidationError):
+        ELEVATED_REASON("harmless ‮esrever")
+
+
 # --- approval: click plus password -------------------------------------------
 
 def test_valid_elevated_goes_pending_with_tier_and_reason(make_broker, audit):
@@ -122,6 +153,18 @@ def test_approve_without_password_is_denied(make_broker, audit, runner):
     last = records(audit, p["request"])[-1]
     assert last["status"] == "denied" and last["reason"] == "password not confirmed"
     assert last["polkit"] == "pkcheck exit 3" and last["approver"] == "owner"
+
+
+def test_approver_without_start_time_cannot_approve_elevated(make_broker, runner):
+    # No start time at connect: never fall back to a later lookup (pid could be reused).
+    p, decision, result, auth, snap = _flow(make_broker, peer_start=None)
+    assert decision["status"] == "error" and decision["error"] == "approver process unknown"
+    assert auth.calls == [] and runner.calls == [] and result["status"] == "denied"
+
+
+def test_authorizer_never_looks_up_the_start_time_itself(monkeypatch):
+    monkeypatch.setattr(broker_mod.subprocess, "run", lambda *a, **k: 1 / 0)
+    assert Authorizer().check(os.getpid(), os.getuid()) == (False, "approver process gone")
 
 
 def test_plain_decide_never_approves_elevated(make_broker, runner):
@@ -190,7 +233,7 @@ def test_request_expiring_during_password_check_does_not_run(make_broker, runner
         while not b.pending:
             await asyncio.sleep(0.01)
         rid = next(iter(b.pending))
-        return await b.decide_async(OWNER, rid, True), await task
+        return await b.decide_async(OWNER, rid, True, peer_start=4711), await task
     decision, result = run(go())
     assert decision["status"] == "unknown" and result["status"] == "expired"
     assert runner.calls == []
@@ -218,12 +261,19 @@ def test_cage_argv_pins_every_property():
         "--quiet", "--service-type=exec", "--expand-environment=no",
         "-p", "RuntimeMaxSec=600",
         "-p", "ProtectHome=yes",
+        "-p", "PrivateTmp=yes",
         "-p", "InaccessiblePaths=-/media -/mnt -/run/media -/sys/firmware -/etc/tuxbutler "
               "-/var/lib/tuxbutler-broker -/run/dbus/system_bus_socket -/run/systemd/private "
-              "-/etc/shadow -/etc/gshadow -/run/tuxbutler",
+              "-/etc/shadow -/etc/gshadow -/run/tuxbutler -/run/snapd.socket "
+              "-/run/snapd-snap.socket -/run/docker.sock -/run/containerd -/run/libvirt "
+              "-/var/snap/lxd/common/lxd/unix.socket",
         "-p", "ReadOnlyPaths=-/boot/efi -/usr/lib/tuxbutler -/etc/apparmor.d -/etc/systemd/system "
               "-/var/log/tuxbutler -/etc/polkit-1 -/etc/sudoers -/etc/sudoers.d -/etc/passwd "
-              "-/etc/group -/etc/audit",
+              "-/etc/group -/etc/audit -/usr/share/polkit-1 -/usr/bin/pkcheck "
+              "-/etc/ld.so.preload -/etc/ld.so.conf.d -/etc/pam.d -/etc/xdg/autostart "
+              "-/etc/profile.d -/etc/bash.bashrc -/etc/X11/Xsession.d -/etc/systemd/user "
+              "-/usr/lib/systemd/system -/usr/lib/systemd/user -/run/systemd/system "
+              "-/etc/cron.d -/etc/crontab -/var/spool/cron",
         "-p", "DevicePolicy=closed",
         "-p", "ProtectKernelModules=yes",
         "-p", "ProtectKernelTunables=yes",
@@ -235,9 +285,11 @@ def test_cage_argv_pins_every_property():
         "-p", "RestrictSUIDSGID=yes",
         "-p", "LockPersonality=yes",
         "-p", "ProtectProc=invisible",
-        "-p", "SystemCallFilter=~@mount @module @clock @reboot @swap @raw-io @cpu-emulation @obsolete",
+        "-p", "SystemCallFilter=~@mount @module @clock @reboot @swap @raw-io @cpu-emulation @obsolete "
+              "open_by_handle_at name_to_handle_at bpf perf_event_open kexec_load kexec_file_load",
         "-p", "CapabilityBoundingSet=~CAP_SYS_ADMIN CAP_SYS_MODULE CAP_SYS_TIME CAP_SYS_RAWIO "
-              "CAP_SYS_BOOT CAP_MAC_ADMIN CAP_MAC_OVERRIDE CAP_LINUX_IMMUTABLE CAP_SYS_PTRACE",
+              "CAP_SYS_BOOT CAP_MAC_ADMIN CAP_MAC_OVERRIDE CAP_LINUX_IMMUTABLE CAP_SYS_PTRACE "
+              "CAP_DAC_READ_SEARCH CAP_BPF CAP_PERFMON",
         "-p", "Environment=PATH=/usr/sbin:/usr/bin:/sbin:/bin",
         "-p", "Environment=LANG=C.UTF-8",
         "-p", "Environment=LC_ALL=C.UTF-8",

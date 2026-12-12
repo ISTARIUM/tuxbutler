@@ -6,6 +6,7 @@ import json
 import os
 import re
 import subprocess
+import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable
@@ -368,7 +369,13 @@ PRIORITY = v.OneOf("priority", ("emerg", "alert", "crit", "err", "warning", "not
 
 class Text(v.Pattern):
     """Free text shown verbatim to the owner: printable only (no escape codes that could
-    redraw the approval prompt), newline and tab only where `multiline` allows them."""
+    redraw the approval prompt), newline and tab only where `multiline` allows them.
+    Nothing that hides part of the text from a reader either: no format characters (bidi
+    overrides, zero-width), no long blank stretches, no long space runs mid-line that push
+    the rest past the edge of the view."""
+
+    MAX_BLANK_LINES = 2
+    MAX_SPACE_RUN = 8
 
     def __init__(self, what: str, max_len: int, multiline: bool):
         super().__init__(what, r".*", max_len)
@@ -379,8 +386,19 @@ class Text(v.Pattern):
             raise ValidationError(f"{self.what}: expected a string")
         if not 1 <= len(value) <= self.max_len:
             raise ValidationError(f"{self.what} must be 1..{self.max_len} characters")
+        # isprintable() already refuses Cf; spelled out because this is what hides text.
+        if any(unicodedata.category(c) == "Cf" for c in value):
+            raise ValidationError(f"{self.what}: invisible format characters are not allowed")
         if not all(c.isprintable() or c in self.extra for c in value):
             raise ValidationError(f"{self.what}: control characters are not allowed")
+        blank = 0
+        for line in value.split("\n"):
+            blank = blank + 1 if not line.strip() else 0
+            if blank > self.MAX_BLANK_LINES:
+                raise ValidationError(f"{self.what}: more than {self.MAX_BLANK_LINES} blank lines in a row")
+            if " " * (self.MAX_SPACE_RUN + 1) in line.lstrip(" \t"):
+                raise ValidationError(f"{self.what}: more than {self.MAX_SPACE_RUN} spaces in a row "
+                                      "after the indentation")
         return value
 
 

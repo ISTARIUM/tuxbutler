@@ -23,6 +23,7 @@ import shutil
 import signal
 import stat
 import subprocess
+import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
@@ -82,12 +83,14 @@ BACKGROUNDS = "/usr/share/backgrounds/"
 PRIVATE_KEY = re.compile(r"recent|history|search|passw")
 
 # --- U3 allowlist: exact paths below ~/.config ---------------------------------------------
+# Only files none of whose directives start a program. Terminals (shell, hints), editors
+# (tasks, formatters, syntax hooks) and players (scripts) are out for good.
 CONFIG_FILES = frozenset({
-    "kitty/kitty.conf", "alacritty/alacritty.toml", "micro/settings.json", "nano/nanorc",
-    "htop/htoprc", "mpv/mpv.conf", "fontconfig/fonts.conf", "gtk-3.0/settings.ini",
-    "gtk-4.0/settings.ini", "Code/User/settings.json", "Code/User/keybindings.json",
-    "VSCodium/User/settings.json", "foot/foot.ini", "ghostty/config",
+    "micro/settings.json", "htop/htoprc", "fontconfig/fonts.conf",
+    "gtk-3.0/settings.ini", "gtk-4.0/settings.ini",
 })
+# gtk-modules loads shared objects into every GTK app of the owner.
+_GTK_MODULES = re.compile(r"^[ \t]*gtk[ \t_-]*modules", re.I | re.M)
 
 _SCHEMA = re.compile(r"[a-z0-9][a-z0-9.-]{0,127}")
 _KEY = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
@@ -136,10 +139,10 @@ ACTIONS: dict[str, tuple[str, dict]] = {
     "user.extension_list": (READ, {}),
     "user.extension_enable": (APPROVE, {"uuid": _s("extension uuid from user_extension_list", 200)}),
     "user.extension_disable": (APPROVE, {"uuid": _s("extension uuid from user_extension_list", 200)}),
-    "user.config_read": (APPROVE, {"app": _s("folder below ~/.config, e.g. kitty", 64),
-                                   "file": _s("file in that folder, e.g. kitty.conf", 128)}),
-    "user.config_write": (APPROVE_DIFF, {"app": _s("folder below ~/.config, e.g. kitty", 64),
-                                         "file": _s("file in that folder, e.g. kitty.conf", 128),
+    "user.config_read": (APPROVE, {"app": _s("folder below ~/.config, e.g. gtk-3.0", 64),
+                                   "file": _s("file in that folder, e.g. settings.ini", 128)}),
+    "user.config_write": (APPROVE_DIFF, {"app": _s("folder below ~/.config, e.g. gtk-3.0", 64),
+                                         "file": _s("file in that folder, e.g. settings.ini", 128),
                                          "content": _s("the complete new file content", MAX_CONFIG)}),
     "user.undo": (APPROVE, {}),
 }
@@ -306,6 +309,8 @@ class Butler:
         self.runner = runner or Runner()
         self.data_dirs = data_dirs if data_dirs is not None else default_data_dirs(self.home)
         self.system_autostart = system_autostart
+        xdh = os.environ.get("XDG_DATA_HOME", "") if home is None else ""
+        self.data_home = (xdh if xdh.startswith("/") else os.path.join(self.home, ".local/share")).rstrip("/")
         # XDG_STATE_HOME only for the real account; an explicit home (tests) stays self-contained.
         xdg = os.environ.get("XDG_STATE_HOME", "") if home is None else ""
         base = xdg if xdg.startswith("/") else os.path.join(self.home, ".local/state")
@@ -353,8 +358,13 @@ class Butler:
         if not self.is_change(req):
             return {"status": "ok", "output": _cap(result)}
         output, old = result
-        self._log({"action": req.action, "args": self._log_args(req), "status": "ok",
-                   "summary": req.summary, "old": old})
+        try:
+            self._log({"action": req.action, "args": self._log_args(req), "status": "ok",
+                       "summary": req.summary, "old": old})
+        except OSError as e:
+            # The change went through: saying "failed" would invite doing it again.
+            note = f"not logged, cannot be undone ({e.strerror or e})"
+            return {"status": "ok", "output": f"{output}\n{note}", "note": note}
         return {"status": "ok", "output": output}
 
     def history(self, n: int = 20) -> list[dict]:
@@ -429,6 +439,14 @@ class Butler:
 
     def _gs_get(self, schema: str, key: str) -> str:
         return self._cmd("gsettings", "get", schema, key).strip()
+
+    def _set_marker(self, old: dict, schema: str, key: str) -> dict:
+        """Add what the key reads after tuxbutler's change, so undo can tell later edits.
+        If the read-back fails, the record stays as before (undo without the check)."""
+        try:
+            return {**old, "set": self._gs_get(schema, key)}
+        except Failed:
+            return old
 
     def _c_undo(self, a):
         r = self.last_change()
@@ -514,7 +532,7 @@ class Butler:
         s, k = req.args["schema"], req.args["key"]
         old = self._gs_get(s, k)
         self._cmd("gsettings", "set", s, k, req.args["value"])
-        return f"done: {k} = {req.args['value']}", {"value": old}
+        return f"done: {k} = {req.args['value']}", self._set_marker({"value": old}, s, k)
 
     def _c_setting_reset(self, a):
         self._key(a["schema"], a["key"])
@@ -529,10 +547,12 @@ class Butler:
         s, k = req.args["schema"], req.args["key"]
         old = self._gs_get(s, k)
         self._cmd("gsettings", "reset", s, k)
-        return f"done: {k} reset to default", {"value": old}
+        return f"done: {k} reset to default", self._set_marker({"value": old}, s, k)
 
     def _u_setting_set(self, args, old):
         self._key(args["schema"], args["key"])
+        if "set" in old and self._gs_get(args["schema"], args["key"]) != old["set"]:
+            raise Failed(f"{args['schema']} {args['key']} was changed after tuxbutler set it; left alone")
         self._cmd("gsettings", "set", args["schema"], args["key"], old["value"])
 
     _u_setting_reset = _u_setting_set
@@ -591,10 +611,20 @@ class Butler:
         path = f"{CUSTOM_DIR}tuxbutler-{n}/"
         rel = f"{CUSTOM}:{path}"
         # The command is always gtk-launch with a validated desktop id, never free text.
-        self._cmd("gsettings", "set", rel, "name", _gstr(a["name"]))
-        self._cmd("gsettings", "set", rel, "command", _gstr(f"gtk-launch {a['app']}"))
-        self._cmd("gsettings", "set", rel, "binding", _gstr(a["binding"]))
-        self._cmd("gsettings", "set", MEDIA_KEYS, "custom-keybindings", _strv(old + [path]))
+        written = []
+        try:
+            for k, v in (("name", _gstr(a["name"])), ("command", _gstr(f"gtk-launch {a['app']}")),
+                         ("binding", _gstr(a["binding"]))):
+                self._cmd("gsettings", "set", rel, k, v)
+                written.append(k)
+            self._cmd("gsettings", "set", MEDIA_KEYS, "custom-keybindings", _strv(old + [path]))
+        except Failed:
+            for k in written:  # no half shortcut left behind
+                try:
+                    self._cmd("gsettings", "reset", rel, k)
+                except Failed:
+                    pass
+            raise
         return f"done: {a['binding']} opens {a['app']}", {"list": old, "path": path}
 
     def _u_shortcut_add(self, args, old):
@@ -651,6 +681,7 @@ class Butler:
         """Installed desktop ids (XDG rules: the first data dir wins), Hidden ones dropped."""
         found: dict[str, dict] = {}
         for base in self.data_dirs:
+            own = base.rstrip("/") == self.data_home
             root = os.path.join(base, "applications")
             for dirpath, _dirs, files in os.walk(root):
                 for f in sorted(files):
@@ -661,7 +692,8 @@ class Butler:
                     if did in found:
                         continue
                     text = _read_small(path)
-                    found[did] = {"path": path, **(_desktop_fields(text) if text else {"Hidden": "true"})}
+                    found[did] = {"path": path, "own": own,
+                                  **(_desktop_fields(text) if text else {"Hidden": "true"})}
         return {k: v for k, v in found.items()
                 if v.get("Hidden") != "true" and v.get("Type", "Application") == "Application"}
 
@@ -681,6 +713,9 @@ class Butler:
         lines = []
         for did, v in sorted(self._apps().items()):
             if v.get("NoDisplay") == "true":
+                continue
+            if v["own"]:  # the owner's own launchers: their text may name their files
+                lines.append(did)
                 continue
             line = f"{did}  {v.get('Name', '')}"
             if v.get("Comment"):
@@ -709,14 +744,62 @@ class Butler:
         a["app"] = app["id"]
         return Request("", a, APPROVE, f"Open {a['mime']} with {app['name']} ({app['id']})")
 
+    _MIMEAPPS = ((".config",), "mimeapps.list")
+
+    def _user_default(self, mime: str) -> str | None:
+        """The owner's own entry for `mime` in ~/.config/mimeapps.list. The system default
+        that xdg-mime query falls back to is not the owner's and is never written back."""
+        found = self._read_file(*self._MIMEAPPS, MAX_CONFIG)
+        if found is None:
+            return None
+        section = None
+        for line in found[0].splitlines():
+            s = line.strip()
+            if s.startswith("["):
+                section = s
+            elif section == "[Default Applications]" and "=" in s and s.split("=", 1)[0].strip() == mime:
+                return s.split("=", 1)[1].strip()
+        return None
+
+    def _set_user_default(self, mime: str, value: str | None) -> None:
+        """Replace (or with None drop) only the first entry for `mime`, nothing else."""
+        found = self._read_file(*self._MIMEAPPS, MAX_CONFIG)
+        if found is None:
+            raise Failed("mimeapps.list is gone; left alone")
+        section, out, done = None, [], False
+        for line in found[0].splitlines():
+            s = line.strip()
+            if s.startswith("["):
+                section = s
+            elif (not done and section == "[Default Applications]" and "=" in s
+                  and s.split("=", 1)[0].strip() == mime):
+                done = True
+                if value is not None:
+                    out.append(f"{mime}={value}")
+                continue
+            out.append(line)
+        self._write_file(*self._MIMEAPPS, "\n".join(out) + "\n")
+
     def _r_default_app_set(self, req):
         mime, app = req.args["mime"], req.args["app"]
-        old = self._cmd("xdg-mime", "query", "default", mime).strip()
+        prev = self._user_default(mime)
         self._cmd("xdg-mime", "default", app, mime)
-        return f"done: {mime} opens with {app}", {"app": old}
+        try:
+            now = self._user_default(mime)
+        except (Rejected, OSError):
+            now = None
+        return f"done: {mime} opens with {app}", {"prev": prev, "set": now}
 
     def _u_default_app_set(self, args, old):
         mime = self._mime(args["mime"])
+        if "set" in old:
+            if old["set"] is None:
+                raise Failed("tuxbutler's entry was not found in mimeapps.list; left alone")
+            if self._user_default(mime) != old["set"]:
+                raise Failed(f"the default app for {mime} was changed after tuxbutler set it; left alone")
+            self._set_user_default(mime, old["prev"])
+            return
+        # Records from before this check: the old value came from xdg-mime query.
         prev = old.get("app") or ""
         if prev:
             if not _APP.fullmatch(prev):
@@ -827,6 +910,8 @@ class Butler:
             if mine is not None:
                 if mine.get(MARKER) != "true":
                     raise Failed("the autostart entry is no longer tuxbutler's; left alone")
+                if old.get("sha") and _sha(mine["text"]) != old["sha"]:
+                    raise Failed("the autostart entry was changed after tuxbutler wrote it; left alone")
                 self._unlink_file(self._AUTOSTART, did)
         else:
             if self._autostart_user(did) is not None:
@@ -921,7 +1006,12 @@ class Butler:
         uuid = req.args["uuid"]
         on, _ = self._extensions()
         self._cmd("gnome-extensions", verb, uuid)
-        return f"done: {uuid} {verb}d", {"enabled": uuid in on}
+        old = {"enabled": uuid in on}
+        try:
+            old["now"] = uuid in self._extensions()[0]
+        except Failed:
+            pass  # no read-back: undo without the check, as before
+        return f"done: {uuid} {verb}d", old
 
     def _r_extension_enable(self, req):
         return self._r_extension(req, "enable")
@@ -932,6 +1022,8 @@ class Butler:
     def _u_extension_enable(self, args, old):
         if not _UUID.fullmatch(args["uuid"]):
             raise Failed("invalid extension uuid")
+        if "now" in old and (args["uuid"] in self._extensions()[0]) != old["now"]:
+            raise Failed(f"{args['uuid']} was switched after tuxbutler did it; left alone")
         self._cmd("gnome-extensions", "enable" if old["enabled"] else "disable", args["uuid"])
 
     _u_extension_disable = _u_extension_enable
@@ -958,8 +1050,11 @@ class Butler:
         content = a["content"]
         if len(content.encode()) > MAX_CONFIG:
             raise Rejected(f"content is larger than {MAX_CONFIG // 1024} KiB")
-        if "\x00" in content:
-            raise Rejected("content must be text")
+        # Control and format characters (ESC, C1, bidi overrides) could hide lines in the diff.
+        if any(c not in "\n\t" and unicodedata.category(c) in ("Cc", "Cf") for c in content):
+            raise Rejected("content must be text without control or format characters")
+        if rel.startswith("gtk-") and _GTK_MODULES.search(content):
+            raise Rejected("gtk-modules loads code into every GTK app; not allowed")
         found = self._read_file(dirs, name, MAX_CONFIG)
         old = None if found is None else found[0]
         if old == content:

@@ -64,7 +64,7 @@ USER_DESCRIPTIONS = {
     "user.extension_list": "List the owner's GNOME Shell extensions and whether they are on.",
     "user.extension_enable": "Turn on an installed GNOME Shell extension.",
     "user.extension_disable": "Turn off a GNOME Shell extension.",
-    "user.config_read": "Read one allowlisted app config file below ~/.config (e.g. kitty/kitty.conf).",
+    "user.config_read": "Read one allowlisted app config file below ~/.config (e.g. gtk-3.0/settings.ini).",
     "user.config_write": "Replace one allowlisted app config file below ~/.config with new content "
                          "(send the complete file).",
     "user.undo": "Undo the last change tuxbutler made in the owner's account.",

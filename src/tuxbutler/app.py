@@ -21,7 +21,7 @@ gi.require_version("Adw", "1")
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango  # noqa: E402
 
 from . import __version__  # noqa: E402
-from .display import audit_line, butler_line, link_markup, plain_text  # noqa: E402
+from .display import audit_line, butler_line, link_markup, plain_text, strip_controls  # noqa: E402
 from .session import (APPROVE_SOCK, CHAT_SOCK, UI, Prompt, Session, Unavailable,  # noqa: E402
                       set_result, should_notify)
 
@@ -30,6 +30,7 @@ POLL_SECONDS = 10  # approve.sock while idle: requests from elsewhere (CLI, a ca
 XORG_HINT = ("You are in an Xorg session: other programs could click Allow. "
              "Wayland is safer.")
 ELEVATED_WARNING = "Runs as administrator. Your password will be asked next."
+ALLOW_DELAY_MS = 700  # a click meant for something else must not land on a fresh Allow
 
 CSS = """
 .tb-user { background-color: alpha(@accent_bg_color, 0.18); border-radius: 12px;
@@ -63,12 +64,17 @@ def _label(text: str = "", *classes: str, markup: bool = False, selectable: bool
     return lab
 
 
-def _mono_view(text: str, max_height: int = 240) -> Gtk.ScrolledWindow:
+def _mono_view(text: str, max_height: int | None = 240) -> Gtk.ScrolledWindow:
+    """Wrapped, so nothing hides past the right edge. max_height None: always all of it."""
     view = Gtk.TextView(editable=False, cursor_visible=False, monospace=True,
-                        wrap_mode=Gtk.WrapMode.NONE, top_margin=6, bottom_margin=6,
+                        wrap_mode=Gtk.WrapMode.WORD_CHAR, top_margin=6, bottom_margin=6,
                         left_margin=8, right_margin=8)
     view.get_buffer().set_text(text.rstrip("\n"))
-    sw = Gtk.ScrolledWindow(propagate_natural_height=True, max_content_height=max_height)
+    sw = Gtk.ScrolledWindow(propagate_natural_height=True, hscrollbar_policy=Gtk.PolicyType.NEVER)
+    if max_height is None:
+        sw.set_vscrollbar_policy(Gtk.PolicyType.NEVER)
+    else:
+        sw.set_max_content_height(max_height)
     sw.set_child(view)
     sw.add_css_class("card")
     return sw
@@ -87,16 +93,16 @@ class Bridge(UI):
         self.win = win
 
     def text(self, text):
-        _idle(self.win.add_agent_text, text)
+        _idle(self.win.add_agent_text, strip_controls(text))
 
     def tool(self, line):
-        _idle(self.win.add_dim, f"· {line}")
+        _idle(self.win.add_dim, f"· {strip_controls(line)}")
 
     def error(self, text):
-        _idle(self.win.add_error, text)
+        _idle(self.win.add_error, strip_controls(text))
 
     def note(self, text):
-        _idle(self.win.add_dim, f"· {text}")
+        _idle(self.win.add_dim, f"· {strip_controls(text)}")
 
     def ask(self, prompt: Prompt) -> Future:
         fut: Future = Future()
@@ -127,17 +133,20 @@ class Card(Gtk.Box):
             heading = "Approval needed"
         self.append(_label(heading, "heading"))
         if elevated:
+            # Verbatim (the broker only accepts printable text), wrapped and never cut short.
+            n = prompt.command.count("\n") + 1
             self.append(_label("Runs as root, in a cage without access to homes, disks, firmware. "
                                "The command exactly as it will run:", "dim-label"))
-            self.append(_mono_view(prompt.command, 200))
+            self.append(_label(f"{n} line{'s' if n != 1 else ''}", "dim-label", "caption"))
+            self.append(_mono_view(prompt.command, None))
             self.append(_label(f"Reason: {prompt.reason}"))
             self.append(_label(ELEVATED_WARNING, "error"))
         else:
-            self.append(_label(prompt.title))
+            self.append(_label(strip_controls(prompt.title)))
             if prompt.args:
-                self.append(_label(prompt.args, "dim-label", "tb-mono"))
+                self.append(_label(strip_controls(prompt.args), "dim-label", "tb-mono"))
             if prompt.diff:
-                self.append(_mono_view(prompt.diff))
+                self.append(_mono_view(strip_controls(prompt.diff)))
         self.result = _label("", "dim-label")
         self.result.set_visible(False)
         self.append(self.result)
@@ -147,11 +156,25 @@ class Card(Gtk.Box):
         allow.add_css_class("destructive-action" if elevated else "suggested-action")
         # Never the default widget, never auto-focused: Enter must not approve.
         allow.set_receives_default(False)
+        # Not clickable until the card has been on screen for a moment.
+        allow.set_sensitive(False)
+        self.allow, self._armed = allow, False
+        self.connect("map", lambda *_: self._arm())
         deny.connect("clicked", lambda *_: self.answer(False))
         allow.connect("clicked", lambda *_: self.answer(True))
         self.buttons.append(deny)
         self.buttons.append(allow)
         self.append(self.buttons)
+
+    def _arm(self) -> None:
+        if self._armed:
+            return
+        self._armed = True
+
+        def enable():
+            self.allow.set_sensitive(True)
+            return GLib.SOURCE_REMOVE
+        GLib.timeout_add(ALLOW_DELAY_MS, enable)
 
     def answer(self, ok: bool) -> None:
         self.buttons.set_visible(False)
@@ -297,7 +320,7 @@ class Window(Adw.ApplicationWindow):
         prompt.handle = card
         self._stick = True  # a question must be seen
         self._append(card)
-        self.notify_owner("approval", "tuxbutler needs your approval", prompt.title)
+        self.notify_owner("approval", "tuxbutler needs your approval", strip_controls(prompt.title))
 
     def card_decided(self, prompt: Prompt, result: str, warning: str = "") -> None:
         card = prompt.handle
@@ -336,6 +359,8 @@ class Window(Adw.ApplicationWindow):
             self.session.turn(text)
         except Unavailable as e:
             self.session.ui.turn_done("unavailable", str(e))
+        except Exception as e:  # never leave the window busy
+            self.session.ui.turn_done("error", f"internal error: {type(e).__name__}: {e}")
 
     def stop(self) -> None:
         self.stop_btn.set_sensitive(False)
@@ -483,7 +508,9 @@ class Window(Adw.ApplicationWindow):
                 lines = load()
             except (Unavailable, OSError) as e:
                 lines = [f"Not available: {e}"]
-            _idle(text.get_buffer().set_text, "\n".join(lines) or "Nothing yet.")
+            body = strip_controls("\n".join(lines)) or "Nothing yet."
+            # GTK objects only on the main loop: get_buffer() runs there too.
+            _idle(lambda: text.get_buffer().set_text(body))
         _background(work)
 
     def show_changelog(self) -> None:

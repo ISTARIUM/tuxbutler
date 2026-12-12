@@ -16,6 +16,14 @@ _EM = re.compile(r"(?<![\w*])\*(?=\S)([^*\n]+?)(?<=\S)\*(?![\w*])")
 _CODE = re.compile(r"`([^`\n]+)`")
 # http(s) only; stops at whitespace and at characters that cannot end a URL in prose.
 _URL = re.compile(r"https?://[^\s<>\"'`]+[^\s<>\"'`.,;:!?)\]}]")
+# C0 except tab and newline, DEL, C1 (ESC and CSI included).
+_CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+
+
+def strip_controls(text: str) -> str:
+    """Control characters out of text the agent wrote (answers, tool lines, diffs), so it
+    cannot move the cursor, clear lines or redraw an approval prompt. Newline and tab stay."""
+    return _CONTROL.sub("", text)
 
 
 def plain_text(text: str, strong: tuple[str, str] = ("", "")) -> str:
