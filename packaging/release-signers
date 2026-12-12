@@ -1,0 +1,7 @@
+# tuxbutler release signers (ssh-keygen allowed_signers format), installed root-owned 0644 to
+# /etc/tuxbutler/release-signers. `tuxbutler update` verifies every release against the file
+# that is installed at that moment; a release can only change the key if the old key signed it.
+#
+# No key yet: releases are not signed so far, and `tuxbutler update` refuses until a line
+# like this one (without the leading "# ") is here:
+# release@istarium namespaces="tuxbutler-release" ssh-ed25519 AAAA...

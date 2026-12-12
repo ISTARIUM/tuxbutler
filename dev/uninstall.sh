@@ -10,10 +10,18 @@ PURGE=0
 [ "${1:-}" = --purge ] && PURGE=1
 STATE=/var/lib/tuxbutler-dev
 
+systemctl disable --now tuxbutler-update.timer tuxbutler-update.service tuxbutler-update-now.service \
+    2>/dev/null
 systemctl disable --now tuxbutler-agentd.service tuxbutler-agentd.socket tuxbutler-brokerd.service 2>/dev/null
 rm -f /etc/systemd/system/tuxbutler-brokerd.service /etc/systemd/system/tuxbutler-agentd.service \
-    /etc/systemd/system/tuxbutler-agentd.socket
+    /etc/systemd/system/tuxbutler-agentd.socket \
+    /etc/systemd/system/tuxbutler-update.service /etc/systemd/system/tuxbutler-update-now.service \
+    /etc/systemd/system/tuxbutler-update.timer
 systemctl daemon-reload
+# Self-update: release key, autoupdate switch, downloads and backup, last result.
+rm -f /etc/tuxbutler/release-signers /etc/tuxbutler/autoupdate
+rmdir /etc/tuxbutler 2>/dev/null
+rm -rf /var/cache/tuxbutler /var/lib/tuxbutler-update
 
 if [ -f /etc/apparmor.d/tuxbutler-agent ]; then
     apparmor_parser -R /etc/apparmor.d/tuxbutler-agent 2>/dev/null

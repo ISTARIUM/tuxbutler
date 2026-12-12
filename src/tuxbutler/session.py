@@ -16,6 +16,7 @@ from concurrent.futures import CancelledError, Future, InvalidStateError
 from concurrent.futures import TimeoutError as FutureTimeout
 from dataclasses import dataclass, field
 
+from . import updater
 from .butler import READ, Butler, Rejected
 from .client import Client, access_hint
 from .display import args_line, tool_line
@@ -412,6 +413,33 @@ class Session:
                 self.approvals.check()
             except Exception:  # never take the butler question down with it
                 pass
+
+    # --- update notice ----------------------------------------------------------------
+    def announce_update(self, status_path: str = updater.STATUS_PATH) -> bool:
+        """Once per update result: tell the owner it ran (updated, rolled back, failed).
+        What was shown is remembered in the owner's state dir, next to the butler log."""
+        status = updater.read_status(status_path)
+        if not status or status.get("result") not in updater.NOTIFY_RESULTS:
+            return False
+        text = updater.notice_text(status)
+        stamp = str(status.get("time", ""))[:40]
+        seen_path = os.path.join(os.path.dirname(self.butler.log_path), "update-seen")
+        try:
+            with open(seen_path, encoding="utf-8") as f:
+                if f.read(64).strip() >= stamp:
+                    return False
+        except OSError:
+            pass
+        if not text:
+            return False
+        self.ui.note(text)
+        try:
+            os.makedirs(os.path.dirname(seen_path), mode=0o700, exist_ok=True)
+            with open(seen_path, "w", encoding="utf-8") as f:
+                f.write(stamp + "\n")
+        except OSError:
+            pass  # shown again next time; better than never
+        return True
 
     # --- approve.sock and the owner log, outside turns --------------------------------
     def audit_tail(self, n: int = 50) -> list[dict]:

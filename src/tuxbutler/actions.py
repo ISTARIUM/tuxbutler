@@ -447,6 +447,19 @@ def _elevated(a):
     return [Step(elevated_argv(a["command"]))]
 
 
+# --- self-update (spec §12.1) -------------------------------------------------------------
+# No arguments: source, version and the autoupdate switch are never the agent's to choose.
+TUXBUTLER_CLI = "/usr/lib/tuxbutler/bin/tuxbutler"
+# Runs `tuxbutler update` in manual mode, whatever the autoupdate switch says. --no-block:
+# the update restarts the broker, which must not sit waiting for it.
+UPDATE_NOW_UNIT = "tuxbutler-update-now.service"
+
+
+def _update_started(text: str) -> str:
+    return (text + "\nUpdate started in the background. When it finishes, the services restart "
+            "(this chat ends); the owner sees the result the next time chat or app opens.")
+
+
 def _a(name, tier, build, params=None, **kw) -> Action:
     return Action(name, tier, build, params or {}, **kw)
 
@@ -511,6 +524,11 @@ ACTIONS: dict[str, Action] = {a.name: a for a in [
        {"timezone": Param(v.timezone)}),
     _a("sys.hostname", CHANGE, lambda a: [Step(("hostnamectl", "set-hostname", a["hostname"]))],
        {"hostname": Param(v.HOSTNAME)}),
+    # self-update: report the latest signed release; installing it needs the owner's click
+    _a("sys.update_check", READ, lambda a: [Step((TUXBUTLER_CLI, "update", "--check"))]),
+    _a("sys.update", CONFIRM,
+       lambda a: [Step(("systemctl", "start", "--no-block", "--", UPDATE_NOW_UNIT))],
+       post=_update_started),
     # power
     _a("power.reboot", CONFIRM, lambda a: [Step(("systemctl", "reboot"))]),
     # elevated: the cage limits the run to 600 s; the margin covers unit start and teardown

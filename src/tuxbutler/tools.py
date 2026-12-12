@@ -38,6 +38,10 @@ DESCRIPTIONS = {
     "sys.timezone": "Set the time zone, e.g. Europe/Berlin.",
     "sys.hostname": "Set the computer name.",
     "power.reboot": "Restart the computer.",
+    "sys.update_check": "Installed tuxbutler version and the latest signed release. Use it to tell "
+                        "the owner about a new version.",
+    "sys.update": "Install the latest signed tuxbutler release (fixed source, signature checked, "
+                  "rolled back if the security tests fail). Ends this chat when the services restart.",
     "sys.elevated": "Run one shell command as administrator (root, bash) for a task no other tool "
                     "covers. The owner sees the command verbatim together with your reason.",
     "audit.retention": "Change how many days the audit log is kept.",

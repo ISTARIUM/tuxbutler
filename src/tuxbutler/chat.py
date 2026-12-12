@@ -149,6 +149,7 @@ def run(new: bool = False, path: str = CHAT_SOCK, approve_path: str = APPROVE_SO
     except ImportError:
         pass
     print(f"{BOLD}tuxbutler{RESET} chat. {HELP}")
+    s.announce_update()
     while True:
         try:
             print()

@@ -39,18 +39,8 @@ install -d -o tuxbutler -g tuxbutler -m 0700 /var/lib/tuxbutler
 usermod -aG tuxbutler-users "$OWNER"
 chmod 0700 "$HOME_DIR"
 
-install -d -m 0755 /usr/lib/tuxbutler /usr/lib/tuxbutler/bin
-rm -rf /usr/lib/tuxbutler/tuxbutler
-cp -r src/tuxbutler /usr/lib/tuxbutler/
-find /usr/lib/tuxbutler -name __pycache__ -prune -exec rm -rf {} +
-chown -R root:root /usr/lib/tuxbutler
-chmod -R go-w /usr/lib/tuxbutler
-install -m 0755 bin/tuxbutler-brokerd bin/tuxbutler bin/tuxbutler-agentd bin/tuxbutler-mcp \
-    bin/tuxbutler-login bin/tuxbutler-app /usr/lib/tuxbutler/bin/
-ln -sf /usr/lib/tuxbutler/bin/tuxbutler /usr/local/bin/tuxbutler
-ln -sf /usr/lib/tuxbutler/bin/tuxbutler-login /usr/local/bin/tuxbutler-login
-ln -sf /usr/lib/tuxbutler/bin/tuxbutler-app /usr/local/bin/tuxbutler-app
-install -m 0644 packaging/desktop/eu.istarium.tuxbutler.desktop /usr/share/applications/
+# Code, units, AppArmor, auditd, polkit, release key, update timer: shared with `tuxbutler update`.
+sh dev/install-files.sh .
 
 # Claude Code for the agent user (official installer, lands in /var/lib/tuxbutler/.local).
 if [ ! -x /var/lib/tuxbutler/.local/bin/claude ]; then
@@ -60,17 +50,6 @@ if [ ! -x /var/lib/tuxbutler/.local/bin/claude ]; then
         || echo "WARNING: Claude Code install failed; chat will not work until setup is rerun." >&2
 fi
 
-install -m 0644 packaging/systemd/tuxbutler-brokerd.service packaging/systemd/tuxbutler-agentd.service \
-    packaging/systemd/tuxbutler-agentd.socket \
-    /etc/systemd/system/
-install -m 0644 packaging/apparmor/tuxbutler-agent /etc/apparmor.d/tuxbutler-agent
-apparmor_parser -r /etc/apparmor.d/tuxbutler-agent
-install -m 0640 packaging/audit/tuxbutler.rules /etc/audit/rules.d/tuxbutler.rules
-augenrules --load
-# Password step of the elevated tier; polkitd picks new action files up by itself.
-install -m 0644 packaging/polkit/eu.istarium.tuxbutler.elevated.policy /usr/share/polkit-1/actions/
-
-systemctl daemon-reload
 systemctl enable tuxbutler-brokerd.service tuxbutler-agentd.socket tuxbutler-agentd.service
 systemctl restart tuxbutler-brokerd.service
 systemctl restart tuxbutler-agentd.socket tuxbutler-agentd.service

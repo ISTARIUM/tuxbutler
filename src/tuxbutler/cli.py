@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 
 from .brokerd import RUNDIR
@@ -117,8 +118,68 @@ def cmd_butler_log(b, a) -> int:
     return 0
 
 
+def _is_root() -> bool:
+    return os.geteuid() == 0
+
+
+def cmd_update(a) -> int:
+    """Root side of the self-update (spec §12.1); `--check` works for everyone."""
+    from . import updater
+    if not a.check and not _is_root():
+        print("Run as root: sudo tuxbutler update", file=sys.stderr)
+        return 1
+    u = updater.Updater()
+    if a.check:
+        try:
+            info = u.check()
+        except updater.UpdateError as e:
+            print(f"installed: {updater.__version__}\ncheck failed: {e}")
+            return 1
+        print(f"installed: {info['installed']}")
+        print(f"latest: {info['latest']}")
+        print(f"update available: {'yes' if info['update_available'] else 'no'}")
+        print(f"automatic updates: {'on' if info['autoupdate'] else 'off'}")
+        if not info["release_key"]:
+            print(f"cannot update: {info['key_problem']}")
+        return 0
+    # Unattended (timer, or the unit the agent's approved request starts): no security
+    # check after the install counts as a failure. At a terminal it is only a warning.
+    strict = a.auto or not sys.stdin.isatty()
+    o = u.run(auto=a.auto, strict=strict)
+    if o.result == "off":
+        return 0
+    if o.result == "up_to_date":
+        print(f"tuxbutler {o.old} is up to date ({o.reason}).")
+        return 0
+    if o.result == "updated":
+        print(f"tuxbutler updated from {o.old} to {o.new}. Restart tuxbutler chat / the app.")
+        return 0
+    label = {"rolled_back": "rolled back", "refused": "not updated"}.get(o.result, o.result)
+    print(f"Update {label}: {o.reason}", file=sys.stderr)
+    return 1
+
+
+def cmd_autoupdate(a) -> int:
+    from . import updater
+    if a.state == "status":
+        print(f"Automatic updates: {'on' if updater.autoupdate_enabled() else 'off'}")
+        if not updater.signer_lines():
+            print("No release key installed yet: updates are refused until releases are signed.")
+        return 0
+    if not _is_root():
+        print(f"Run as root: sudo tuxbutler autoupdate {a.state}", file=sys.stderr)
+        return 1
+    updater.set_autoupdate(a.state == "on")
+    print(f"Automatic updates: {a.state} (daily, latest signed release only).")
+    if a.state == "on" and not updater.signer_lines():
+        print("Note: no release key installed yet, so every update is refused until releases are signed.")
+    return 0
+
+
 def main(argv=None) -> int:
+    from . import __version__
     ap = argparse.ArgumentParser(prog="tuxbutler")
+    ap.add_argument("--version", action="version", version=f"tuxbutler {__version__}")
     ap.add_argument("--socket", default=APPROVE_SOCK, help=argparse.SUPPRESS)
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("pending", help="actions waiting for your approval")
@@ -139,7 +200,18 @@ def main(argv=None) -> int:
     p = sub.add_parser("butler-log", help="recent changes tuxbutler made in your account")
     p.add_argument("n", nargs="?", type=int, default=20)
     p.add_argument("--json", action="store_true")
+    p = sub.add_parser("update", help="install the latest signed release (root)")
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--check", action="store_true", help="only show installed and latest version")
+    mode.add_argument("--auto", action="store_true",
+                      help="timer mode: does nothing unless 'tuxbutler autoupdate on'")
+    p = sub.add_parser("autoupdate", help="daily automatic updates: on, off or status")
+    p.add_argument("state", nargs="?", choices=("on", "off", "status"), default="status")
     a = ap.parse_args(argv)
+    if a.cmd == "update":
+        return cmd_update(a)
+    if a.cmd == "autoupdate":
+        return cmd_autoupdate(a)
     if a.cmd == "chat":
         from .chat import run
         return run(new=a.new)

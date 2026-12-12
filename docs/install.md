@@ -148,6 +148,33 @@ Download again (step 3), then run the install again (step 4). The setup is safe 
 replaces the installed code and service files and keeps the Claude sign-in. Claude Code
 updates itself.
 
+Built-in update, **only once releases are signed** (the alpha ships without a release key, so
+until then these commands refuse with "no release key" and the way above stays the way):
+
+```sh
+tuxbutler update --check          # installed and latest version, no root needed
+sudo tuxbutler update             # install the latest signed release now
+sudo tuxbutler autoupdate on      # daily, by itself; "off" switches it off, "status" shows it
+```
+
+What happens:
+
+1. Source is fixed: the latest release of `gitlab.com/mymuc/tuxbutler`. Only a strictly newer
+   version is installed, never an older one.
+2. The download is checked against the release key in `/etc/tuxbutler/release-signers`. No
+   key, no `ssh-keygen`, wrong signature: nothing is installed.
+3. Before installing, the current version is backed up. After the install the services
+   restart and the security tests of the new version run. If something fails, the old
+   version is put back.
+4. The result lands in the audit log (`tuxbutler log`) and is shown once the next time you
+   open `tuxbutler chat` or the app.
+5. Automatic updates are off until you switch them on. The timer runs daily anyway and does
+   nothing while they are off. The agent can only tell you about a new version and ask to
+   install it now (you approve on this machine); it can never switch automatic updates on or
+   change where updates come from.
+
+The chat ends when the services restart; open it again afterwards.
+
 ## 11. Uninstall
 
 ```sh
@@ -155,8 +182,8 @@ sudo sh ~/tuxbutler/dev/uninstall.sh            # keeps the audit log
 sudo sh ~/tuxbutler/dev/uninstall.sh --purge    # deletes the audit log too
 ```
 
-This removes services, AppArmor profile, auditd rules, user and group (including the agent's
-Claude Code and sign-in), and restores the previous mode of your home directory. Packages are
+This removes services, update timer, AppArmor profile, auditd rules, release key and
+autoupdate switch, user and group (including the agent's Claude Code and sign-in), and restores the previous mode of your home directory. Packages are
 only removed if the setup installed them and nothing else depends on them.
 
 ## 12. Troubleshooting

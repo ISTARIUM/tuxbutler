@@ -83,6 +83,18 @@ Then reboot, sign the agent in once with `sudo tuxbutler-login` and start the ch
 Run the same command again. The setup is safe to repeat: it replaces code and service files
 and keeps the Claude sign-in. After that, restart `tuxbutler chat`; a reboot is not needed.
 
+Built in, once releases are signed (until then both refuse, and the command above is the way):
+
+```sh
+sudo tuxbutler update            # install the latest signed release now
+sudo tuxbutler autoupdate on     # check daily and install new releases by itself
+```
+
+`tuxbutler update --check` shows installed and latest version. The update only takes the
+latest release of this repository, checks its signature against the release key installed on
+your machine, runs the security tests afterwards and puts the old version back if they fail.
+The agent can tell you about a new version and ask to install it; you approve it on this machine.
+
 ## Everyday use
 
 1. `tuxbutler app` (or "tuxbutler" in the app menu) opens the desktop window: chat, approval

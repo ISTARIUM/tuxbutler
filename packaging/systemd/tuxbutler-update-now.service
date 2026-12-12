@@ -1,0 +1,37 @@
+[Unit]
+Description=tuxbutler update now (started after the owner approved it)
+Documentation=https://gitlab.com/mymuc/tuxbutler
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# Manual mode: updates whatever the autoupdate switch says. Same fixed source, same
+# signature check; the broker starts this unit only for the confirm action sys.update.
+ExecStart=/usr/lib/tuxbutler/bin/tuxbutler update
+# Restarting the broker waits for a running apt; the post-update security tests take time too.
+TimeoutStartSec=2h
+# --- hardening; identical in tuxbutler-update.service (a unit test compares them) ---
+# An installer: it writes code, units, the AppArmor profile, auditd rules and the polkit
+# action, loads them and restarts services. The rest of the system stays read-only, homes
+# are out of sight. The security tests after the update run in their own transient unit.
+UMask=0022
+ProtectSystem=strict
+ReadWritePaths=-/usr/lib/tuxbutler -/usr/local/bin -/usr/share/applications -/usr/share/polkit-1/actions
+ReadWritePaths=-/etc/systemd/system -/etc/apparmor.d -/var/cache/apparmor -/etc/audit -/etc/tuxbutler
+CacheDirectory=tuxbutler
+CacheDirectoryMode=0700
+StateDirectory=tuxbutler-update
+StateDirectoryMode=0755
+LogsDirectory=tuxbutler
+LogsDirectoryMode=0700
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+ProtectKernelModules=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictRealtime=yes
+# --- end hardening ---

@@ -282,6 +282,7 @@ class Window(Adw.ApplicationWindow):
 
         self.connect("close-request", self._on_close)
         self.add_dim("Type your message. Enter sends, Shift+Enter starts a new line.")
+        _background(self.session.announce_update)
         self.set_focus(self.input)
         self.refresh_status()
         self._poll_id = GLib.timeout_add_seconds(POLL_SECONDS, self._poll)

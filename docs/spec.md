@@ -150,6 +150,9 @@ Paths into `/home`, `/root`, `/media`, `/mnt`, `/run/media`, `/run/user` are rej
 | Snapshots | `snap.list`, `snap.create` | read / change |
 | | `snap.rollback` | confirm |
 | Power | `power.reboot` | confirm |
+| Self-update | `sys.update_check` (installed vs latest signed release, §12.1) | read |
+| | `sys.update` (starts the root-side update; no arguments: source and version are fixed) | confirm |
+| | switching automatic updates on/off, the release source, the release key | never |
 
 Service protection is checked against every systemd alias of the requested unit, so an alias
 (`gdm3` for `display-manager`) cannot bypass it. Snaps with classic confinement are not
@@ -276,6 +279,35 @@ sudo sh install.sh
 7. Idempotent: rerun = repair/update. `uninstall` removes everything except snapshots and audit log.
 
 Release artefacts are versioned tarballs with SHA-256 sums; `install.sh` verifies them.
+
+### 12.1 Update (alpha)
+Never from the agent. `tuxbutler update [--check] [--auto]` runs as root (`--check` as anyone);
+M4 replaces it with a `.deb` from an own apt repository.
+1. Source, fixed in code: GitLab release permalink `latest` of `mymuc/tuxbutler`, assets named
+   exactly `tuxbutler-<version>.tar.gz` and `.sig`. https only (redirects too), timeouts, size
+   caps (API 1 MB, tarball 20 MB). Only a strictly newer version (a < b < rc < final) installs.
+2. Trust: SSH signature (`ssh-keygen -Y verify`, namespace `tuxbutler-release`, principal
+   `release@istarium`) against `/etc/tuxbutler/release-signers` as installed **now**; a release
+   changes the key only if the old key signed it, and a release without a key line never
+   replaces an installed key. No key or no `ssh-keygen`: refused, never unsigned.
+3. Unpacking: everything below `tuxbutler-<version>/`, no absolute paths, `..`, hard links,
+   devices or links out of the tree; `__version__` inside must equal the tag.
+4. Install: back up `/usr/lib/tuxbutler` plus the tuxbutler units, AppArmor profile, auditd
+   rules, polkit action, desktop file, `/usr/local/bin` links and release key; run the new
+   tree's `dev/install-files.sh` (the same script `dev/vm-setup.sh` uses); restart broker and
+   agent. Untouched: agent home and Claude sign-in, audit log, `/etc/tuxbutler/autoupdate`,
+   owner data.
+5. Post-check: `tests/security` of the new tree in a transient unit (the update unit cannot
+   see homes). Failure, or a service not running: restore the backup, restart, result
+   `rolled_back`. Missing pytest is a failure when unattended, a warning at a terminal.
+6. Result: audit record `tuxbutler.update` and `/var/lib/tuxbutler-update/status.json` (0644:
+   from, to, result, reason, mode, time). Chat and app show it once per result.
+7. Opt-in: `tuxbutler autoupdate on|off|status` writes `/etc/tuxbutler/autoupdate` (absent =
+   off). `tuxbutler-update.timer` (daily, randomised, persistent) is always enabled and starts
+   `tuxbutler-update.service` (`--auto`, quiet while off). The confirm action `sys.update`
+   starts `tuxbutler-update-now.service` (manual mode) with `--no-block`.
+8. Releases: `dev/release.sh <version> <key>` (clean tree, tag `v<version>`, `__version__`
+   match, `git archive`, sign, verify, `glab release create`); `--dry-run` stops before publishing.
 
 ## 13. Decisions and open questions
 Decided (2026-12-08):
