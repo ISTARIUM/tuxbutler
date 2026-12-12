@@ -4,32 +4,61 @@ An AI agent that administers a Linux desktop for people without Linux knowledge
 (installs, settings, maintenance) without access to their personal data.
 
 > **Alpha (0.1.0a1).** Broker, isolation and terminal chat with the agent (needs a Claude
-> subscription). Snapshots, installer and Matrix chat follow.
+> subscription). Snapshots, desktop app, installer and Matrix chat follow.
 > Not ready for everyday use; only install it on a machine you can afford to reset.
-> Specification: [`docs/spec.md`](docs/spec.md).
 
-## How it works
+## Why tuxbutler
+
+As a consultant I have always wanted to leave Windows behind, at least as my main system.
+It never happened, because even after decades Linux still sends you to the terminal sooner
+or later: for settings, compatibility fixes, installs. That has improved, but it is still far
+from the look and feel of Windows. For months now I have hardly used Microsoft software or
+anything else that needs Windows; my work runs on my own tools and in the browser. The one
+real blocker left is administering Linux. tuxbutler removes it: you tell it in plain language
+what you need, it takes care of updates, packages, services and troubleshooting, and you get
+to simply use Ubuntu.
+
+## What it can do today
+
+Ask in your own words, e.g. "Is my system up to date?", "Install GIMP" or "Why does my
+printer service keep failing?". The agent picks from a fixed set of actions:
+
+1. **Software:** search, install and remove apps (Flathub first, Snap Store as fallback,
+   Ubuntu packages), install updates, clean up unused packages.
+2. **Services:** show status and failed services, start, stop, restart, enable, disable
+   (only services on an allowlist).
+3. **Troubleshooting:** read the system log (filtered so personal data stays out), hardware
+   and driver overview, disk usage, network status.
+4. **System:** install drivers, clean caches, set time zone and host name, reboot.
+
+The agent answers in your language and explains what it did. It refuses anything that would
+touch your files, other partitions or the boot setup.
+
+## How it keeps your data safe
 
 1. The agent runs as its own unprivileged user, without root.
-2. Every admin action goes through a small broker with a fixed whitelist.
-3. Home directories stay locked for the agent (file permissions, systemd, AppArmor).
-4. Risky actions need your local approval at the machine.
-5. Snapshots before every change, plus a rescue mode that works without AI.
+2. Every admin action goes through a small broker with a fixed whitelist. The agent cannot run
+   arbitrary commands.
+3. Home directories stay locked for the agent (file permissions, systemd, AppArmor). These
+   limits are enforced by the operating system, not by instructions to the AI.
+4. Risky actions (reboot, drivers, removals that take other packages along) need your approval
+   at the machine. The chat program asks "Allow this? [y/N]"; a "yes" typed as a chat message
+   does not count.
+5. Partitions, other operating systems, BIOS/UEFI, TPM and Secure Boot are never touched.
+   Dual boot with Windows (including BitLocker) is supported.
+6. Every action is written to an audit log (`tuxbutler log`), kept 30 days by default.
+
+Full root access and "no access to your data" exclude each other. tuxbutler chooses the
+second and widens what the agent may do step by step, action by action.
 
 ## Target system
 
-Ubuntu 24.04 LTS (26.04 LTS planned). Sets up on an existing system, including dual boot
-with Windows; partitions are never changed.
+Ubuntu 24.04 LTS (26.04 LTS planned). Sets up on an existing system; nothing is reinstalled.
 
-## Trying the alpha
+## Installing the alpha
 
-Step by step, starting from an installed Ubuntu: [`docs/install.md`](docs/install.md).
-
-Ubuntu 24.04 only, needs root. The script shows what it will change and asks before it starts;
-`dev/uninstall.sh` undoes everything except the audit log (`--purge` deletes that too).
-
-The broker keeps its audit log for 30 days. `tuxbutler retention` shows the period,
-`tuxbutler retention 90` changes it; `tuxbutler log` shows the last entries.
+Needs Ubuntu 24.04, root and a Claude subscription for the agent. The setup shows what it will
+change and asks before it starts. Full guide: [`docs/install.md`](docs/install.md).
 
 ```sh
 rm -rf ~/tuxbutler && mkdir ~/tuxbutler \
@@ -38,10 +67,48 @@ rm -rf ~/tuxbutler && mkdir ~/tuxbutler \
   && sudo bash ~/tuxbutler/dev/laptop-test.sh
 ```
 
-Then reboot, sign the agent in once with `sudo tuxbutler-login` and chat with
+Then reboot, sign the agent in once with `sudo tuxbutler-login` and start the chat with
 `tuxbutler chat`.
 
-Undo: `sudo sh ~/tuxbutler/dev/uninstall.sh` (add `--purge` to delete the audit log)
+## Updating
+
+Run the same command again. The setup is safe to repeat: it replaces code and service files
+and keeps the Claude sign-in. After that, restart `tuxbutler chat`; a reboot is not needed.
+
+## Everyday use
+
+1. `tuxbutler chat` talks to the agent. `/new` starts a new conversation, `/exit`, `exit` or
+   Ctrl-D quits, Ctrl-C stops the current answer.
+2. `tuxbutler pending` lists actions waiting for approval; `tuxbutler approve <id>` or
+   `tuxbutler deny <id>` decides one.
+3. `tuxbutler log` shows the last actions, `tuxbutler retention 90` keeps the audit log
+   90 days instead of 30.
+4. Copy and paste in the terminal: Ctrl+Shift+C and Ctrl+Shift+V.
+
+## Uninstalling
+
+```sh
+sudo sh ~/tuxbutler/dev/uninstall.sh            # keeps the audit log
+sudo sh ~/tuxbutler/dev/uninstall.sh --purge    # deletes the audit log too
+```
+
+Removes services, AppArmor profile, audit rules, the agent user and its Claude sign-in, and
+restores the previous permissions of your home directory.
+
+## Roadmap
+
+1. **Desktop app:** a native window instead of the terminal, with chat history, normal copy
+   and paste, approval buttons and desktop notifications.
+2. **Butler for your account:** change your own settings (keyboard shortcuts, theme, mouse,
+   default apps, autostart) after you approve each change, with undo. Your documents, browser,
+   mail and keys stay off limits.
+3. **Extended approval:** commands outside the whitelist, only with two approvals (click and
+   password), run in a sandbox with a snapshot before every change.
+4. Snapshots and a rescue mode that runs without AI or network, Wi-Fi, VPN and printer
+   actions, a proper installer, optional Matrix chat.
+
+Details: [`docs/concept-butler.md`](docs/concept-butler.md) and the
+[specification](docs/spec.md).
 
 ## Licence
 
