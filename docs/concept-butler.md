@@ -1,6 +1,7 @@
-# Concept: from admin to butler (draft, 2026-12-12)
+# Concept: from admin to butler (2026-12-12)
 
-Status: concept for owner review. Nothing here is implemented. Builds on `spec.md` rev. 5.
+Status: §3 to §5 implemented 2026-12-12 (code: `butler.py`, `broker.py` elevated tier,
+`session.py`/`app.py`), not yet tested on hardware. Implementation notes in §9. Builds on `spec.md` rev. 5.
 
 ## 1. Goal
 
@@ -145,3 +146,29 @@ a normal account: butler U1/U2 work, system actions are simply not granted.
    personal account), no log text leaving the machine unfiltered, audit forwarding to their
    SIEM, central rollout and config, a licence model.
 6. Not now: personal use first. Revisit after the app and U1/U2 exist.
+
+## 9. Implementation notes (2026-12-12)
+
+1. **Butler route:** the agent calls `user_*` tools; `tuxbutler-mcp` sends them to agentd
+   (`butler.sock`, agent user only), agentd hands them as a `butler` event to the chat client
+   of the running turn, the client (`butler.py`, running as the owner) executes after the
+   owner's click and answers with `butler_result`. No broker involved; no open chat, no butler.
+2. **Read tier without click:** gsettings of allowlisted schemas, app list, autostart and
+   extension lists. Config file reads (U3) need a click. Custom shortcuts only launch an
+   installed app (`gtk-launch <id>`), autostart only copies installed `.desktop` files: no free
+   command reaches the account.
+3. **Owner log + undo:** `~/.local/state/tuxbutler/butler.jsonl` with old values; undo refuses
+   if the owner changed the thing since.
+4. **elevated:** approve.sock approval plus `pkcheck` against the approving process (polkit
+   `auth_admin`, no keep); `/etc` tarball + dpkg selections before; transient unit with
+   `ProtectHome`, closed devices, no modules/clock/mount, no `CAP_SYS_PTRACE` (else
+   `/proc/1/root` leads back into the homes), no system bus, `/run/tuxbutler` hidden (else root
+   in the cage could approve on approve.sock).
+5. **Honest limit of the cage:** it fences mistakes and the obvious paths, not a determined
+   root command. Writable `/usr`, `/etc/cron.d` or unit dirs let a command leave something that
+   runs later outside the cage. The real gate is the owner reading the verbatim command and
+   typing the password. The never-word list is a guard rail with false positives
+   (e.g. `cat /etc/passwd`); the cage also blocks setuid installs and sysctl.
+6. **App:** `session.py` is the GUI-free controller under both the terminal chat and the GTK
+   app; only `app.py` imports gi. AppArmor now also denies the agent X11/ICE sockets (path and
+   abstract), security test `test_display_isolation.py`.

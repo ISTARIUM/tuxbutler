@@ -4,7 +4,8 @@ An AI agent that administers a Linux desktop for people without Linux knowledge
 (installs, settings, maintenance) without access to their personal data.
 
 > **Alpha (0.1.0a1).** Broker, isolation and terminal chat with the agent (needs a Claude
-> subscription). Snapshots, desktop app, installer and Matrix chat follow.
+> subscription). Desktop app, butler for your account settings and the extended approval are
+> built but not yet tested on real hardware. Snapshots, installer and Matrix chat follow.
 > Not ready for everyday use; only install it on a machine you can afford to reset.
 
 ## Why tuxbutler
@@ -30,6 +31,13 @@ printer service keep failing?". The agent picks from a fixed set of actions:
 3. **Troubleshooting:** read the system log (filtered so personal data stays out), hardware
    and driver overview, disk usage, network status.
 4. **System:** install drivers, clean caches, set time zone and host name, reboot.
+5. **Your account (butler, new):** keyboard shortcuts, theme, mouse and touchpad, night light,
+   dock, default apps, autostart, GNOME extensions and the config files of a few listed apps.
+   Every change asks you first and can be undone. Your documents, browser, mail and keys stay
+   off limits, always. That is a fixed boundary, not a setting.
+6. **Extended approval (new):** a command outside the whitelist, only after a click and your
+   password, run in a cage without access to homes, disks and firmware, with a backup of `/etc`
+   before.
 
 The agent answers in your language and explains what it did. It refuses anything that would
 touch your files, other partitions or the boot setup.
@@ -77,13 +85,16 @@ and keeps the Claude sign-in. After that, restart `tuxbutler chat`; a reboot is 
 
 ## Everyday use
 
-1. `tuxbutler chat` talks to the agent. `/new` starts a new conversation, `/exit`, `exit` or
+1. `tuxbutler app` (or "tuxbutler" in the app menu) opens the desktop window: chat, approval
+   buttons, undo, change log. The terminal chat stays as fallback.
+2. `tuxbutler chat` talks to the agent in the terminal. `/new` starts a new conversation, `/exit`, `exit` or
    Ctrl-D quits, Ctrl-C stops the current answer.
-2. `tuxbutler pending` lists actions waiting for approval; `tuxbutler approve <id>` or
+3. `tuxbutler pending` lists actions waiting for approval; `tuxbutler approve <id>` or
    `tuxbutler deny <id>` decides one.
-3. `tuxbutler log` shows the last actions, `tuxbutler retention 90` keeps the audit log
+4. `tuxbutler log` shows the last actions, `tuxbutler retention 90` keeps the audit log
    90 days instead of 30.
-4. Copy and paste in the terminal: Ctrl+Shift+C and Ctrl+Shift+V.
+5. `tuxbutler undo` reverts the last change in your account, `tuxbutler butler-log` lists them.
+6. Copy and paste in the terminal: Ctrl+Shift+C and Ctrl+Shift+V.
 
 ## Uninstalling
 
@@ -97,14 +108,9 @@ restores the previous permissions of your home directory.
 
 ## Roadmap
 
-1. **Desktop app:** a native window instead of the terminal, with chat history, normal copy
-   and paste, approval buttons and desktop notifications.
-2. **Butler for your account:** change your own settings (keyboard shortcuts, theme, mouse,
-   default apps, autostart) after you approve each change, with undo. Your documents, browser,
-   mail and keys stay off limits, always. That is a fixed boundary, not a setting.
-3. **Extended approval:** commands outside the whitelist, only with two approvals (click and
-   password), run in a sandbox with a snapshot before every change.
-4. Snapshots and a rescue mode that runs without AI or network, Wi-Fi, VPN and printer
+1. **Test on real hardware:** desktop app, butler and extended approval.
+2. Notifications without an open window, the interface in your language.
+3. Snapshots and a rescue mode that runs without AI or network, Wi-Fi, VPN and printer
    actions, a proper installer, optional Matrix chat.
 
 Details: [`docs/concept-butler.md`](docs/concept-butler.md) and the
