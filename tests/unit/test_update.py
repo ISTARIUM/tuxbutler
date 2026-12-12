@@ -65,12 +65,12 @@ def _write(path, text):
     return path
 
 
-def test_shipped_signers_file_has_no_key_and_refuses(tmp_path):
-    shipped = REPO / "packaging/release-signers"
-    assert updater.signer_lines(str(shipped)) == []
-    assert "no key yet" in shipped.read_text().lower()
-    with pytest.raises(Refused, match="no release key"):
-        check_signers(str(shipped), keygen="/usr/bin/ssh-keygen")
+def test_shipped_signers_file_has_exactly_the_release_key(tmp_path):
+    lines = updater.signer_lines(str(REPO / "packaging/release-signers"))
+    assert len(lines) == 1
+    principal, options, keytype, _key = lines[0].split()
+    assert (principal, options, keytype) == (
+        "release@istarium", 'namespaces="tuxbutler-release"', "ssh-ed25519")
 
 
 def test_missing_or_comment_only_signers_refuse(tmp_path):

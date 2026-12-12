@@ -2,6 +2,6 @@
 # /etc/tuxbutler/release-signers. `tuxbutler update` verifies every release against the file
 # that is installed at that moment; a release can only change the key if the old key signed it.
 #
-# No key yet: releases are not signed so far, and `tuxbutler update` refuses until a line
-# like this one (without the leading "# ") is here:
-# release@istarium namespaces="tuxbutler-release" ssh-ed25519 AAAA...
+# Format: principal, namespaces option, public key. Rotating the key needs a release signed
+# by the old key that ships the new line.
+release@istarium namespaces="tuxbutler-release" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIN8DqOzgyurGm2m0+IHih9uy10Vr3GViNCqNNyL/AiJ6
