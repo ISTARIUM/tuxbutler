@@ -46,7 +46,8 @@ after a local approval. The agent sees only the result ("done" / error), never f
 1. Every user action is logged in the owner's own log (readable by the owner, not the agent).
 2. Every change stores the old value, so "undo the last change" works without snapshots.
 3. U3 is the first level where content of the account becomes visible to the agent (the
-   diff). Proposal: start with U1 + U2, decide U3 later.
+   diff). Owner decision 2026-12-12: build U1 to U3 together. U3 stays limited to the app
+   allowlist; documents, browser, mail and keys remain out (§1).
 
 ### 3.2 Why not "full access to my account"
 A free shell in the owner account can read every file the owner can read. That ends the
@@ -111,15 +112,16 @@ gsettings and notifications work on both. What differs:
 ## 6. Order
 
 1. App skeleton: chat window + approval cards (replaces terminal, solves copy/paste).
-2. Butler U1 (settings allowlist) + U2 (desktop integration), executed by the app.
+2. Butler U1 (settings allowlist), U2 (desktop integration) and U3 (app config files),
+   executed by the app.
 3. Tier `elevated` with cage and polkit.
-4. Later: U3, notifications without open window, localisation of the UI.
+4. Later: notifications without open window, localisation of the UI.
 
-## 7. Owner decisions needed
+## 7. Owner decisions (2026-12-12)
 
-1. OK that the app uses GTK/libadwaita (not stdlib)?
-2. Ladder U1/U2 now, U3 later: OK?
-3. `elevated` tier with two approvals (click + password): OK, and is the `never` list complete?
+1. App uses GTK 4/libadwaita via `python3-gi`: yes. Broker and agent stay stdlib only.
+2. Ladder: U1, U2 and U3 in one go.
+3. `elevated` with two approvals (click + password): yes. `never` list as in §4, no additions.
 
 ## 8. Idea for discussion: managed machines without root (owner, 2026-12-12)
 
