@@ -1,0 +1,101 @@
+# Concept: from admin to butler (draft, 2026-12-12)
+
+Status: concept for owner review. Nothing here is implemented. Builds on `spec.md` rev. 5.
+
+## 1. Goal
+
+Two roles in one tool:
+1. **Admin** (system side, exists today): updates, packages, services, logs, diagnosis,
+   through the root broker and its whitelist.
+2. **Butler** (owner side, new): takes the small daily annoyances off the owner's hands
+   (shortcuts, theme, default apps, autostart, mouse, display) so the owner never needs
+   a terminal.
+
+Plus a small desktop app that replaces the terminal chat.
+
+The core promise stays: **the agent never reads the owner's data.** Everything below is
+built so that promise is enforced by the system, not by the prompt.
+
+## 2. Where we are
+
+1. System changes: whitelist actions, tiers `read` / `change` / `confirm` / `never`,
+   approval only local via `approve.sock`.
+2. Owner account: unreachable by design (agent is user `tuxbutler`, homes `0700`, AppArmor).
+3. Front end: terminal chat (`tuxbutler chat`).
+
+## 3. Owner settings (butler)
+
+Key idea: the agent never touches the owner account itself. It **proposes** a typed user
+action; the owner's own front end (chat client or app, running as the owner) executes it
+after a local approval. The agent sees only the result ("done" / error), never files.
+
+### 3.1 Ladder
+| Level | What | Approval | Examples |
+|---|---|---|---|
+| U1 settings | gsettings/dconf keys from an allowlist of schemas, read current value + set | one click per change | shortcuts, dark mode, wallpaper from system set, mouse/touchpad, night light, dock, scaling, fonts, power profile |
+| U2 desktop integration | `.desktop` files, autostart entries, default apps (mime), GNOME extensions on/off | one click, shows what is created | "open PDFs with Okular", "start Signal at login" |
+| U3 app config files | single files under `~/.config/<app>/` from an allowlist of apps | click + diff shown first | editor or terminal config |
+| never | documents, browser profiles, mail, keyrings, `~/.ssh`, `~/.gnupg`, shell history, any free command in the account | - | - |
+
+1. Every user action is logged in the owner's own log (readable by the owner, not the agent).
+2. Every change stores the old value, so "undo the last change" works without snapshots.
+3. U3 is the first level where content of the account becomes visible to the agent (the
+   diff). Proposal: start with U1 + U2, decide U3 later.
+
+### 3.2 Why not "full access to my account"
+A free shell in the owner account can read every file the owner can read. That ends the
+core promise and opens the door for prompt injection (a web page or log text that makes the
+agent "help" by uploading a file). The ladder covers the daily annoyances without that.
+
+## 4. System side: extended approval
+
+Today anything outside the whitelist is impossible. Proposal: a new tier **`elevated`** for
+free commands the whitelist does not cover yet, fenced by the kernel instead of the prompt.
+
+1. **Agent proposes** a command plus a plain-language reason. Shown verbatim to the owner.
+2. **Two approvals**: click in the app, then the owner's password (polkit). The agent can
+   do neither.
+3. **Runs in a cage**: a transient systemd unit with
+   1. no access to homes, `/media`, `/mnt`, `/run/media` (`ProtectHome`, inaccessible paths),
+   2. no block devices (`DevicePolicy=closed`): no partitions, no other operating systems,
+   3. no firmware: EFI variables, TPM, Secure Boot, BIOS settings unreachable, `/boot/efi`
+      read-only,
+   4. no mounting, no kernel modules, no clock changes,
+   5. time limit, output captured.
+4. **Snapshot before**, audit entry with the full command and both approvals.
+5. Each `elevated` command that turns out useful becomes a regular whitelist action later.
+   `elevated` is the learning channel, not the normal way.
+
+What stays `never`, also with `elevated`: partition table, filesystems, other OS entries in
+the boot menu, firmware/BIOS, TPM, Secure Boot, user creation/password changes, disabling
+tuxbutler's own fences.
+
+## 5. Desktop app
+
+A small window instead of the terminal.
+
+1. Chat with history, normal copy/paste, links clickable, longer texts readable.
+2. Approval cards in the chat: what, why, risk; buttons Allow / Deny; for `elevated` the
+   password prompt comes from the system.
+3. Butler executor: the app runs as the owner and executes approved U1/U2 actions.
+4. Status: pending updates, free disk, last actions (from the audit log), one-click undo.
+5. Notifications when the daily check finds something, also with the window closed.
+6. Same sockets as the CLI (`chat.sock`, `approve.sock`); the terminal chat stays as fallback.
+
+Technology: GTK 4 + libadwaita via `python3-gi`, preinstalled on Ubuntu 24.04 desktop, looks
+native, no extra download. Breaks "stdlib only" for the app alone; broker and agent stay
+stdlib. Alternative (local web page in the browser) rejected: browser sandbox, extra port,
+looks foreign.
+
+## 6. Order
+
+1. App skeleton: chat window + approval cards (replaces terminal, solves copy/paste).
+2. Butler U1 (settings allowlist) + U2 (desktop integration), executed by the app.
+3. Tier `elevated` with cage and polkit.
+4. Later: U3, notifications without open window, localisation of the UI.
+
+## 7. Owner decisions needed
+
+1. OK that the app uses GTK/libadwaita (not stdlib)?
+2. Ladder U1/U2 now, U3 later: OK?
+3. `elevated` tier with two approvals (click + password): OK, and is the `never` list complete?
