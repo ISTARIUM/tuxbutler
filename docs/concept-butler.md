@@ -99,3 +99,25 @@ looks foreign.
 1. OK that the app uses GTK/libadwaita (not stdlib)?
 2. Ladder U1/U2 now, U3 later: OK?
 3. `elevated` tier with two approvals (click + password): OK, and is the `never` list complete?
+
+## 8. Idea for discussion: managed machines without root (owner, 2026-12-12)
+
+Observation: the split (system side as user `tuxbutler`, butler side as the owner) means the
+butler needs no root. So the same design could serve a company laptop where the user has only
+a normal account: butler U1/U2 work, system actions are simply not granted.
+
+1. **Fits the design:** U1/U2 run as the user anyway. dconf locks set by IT are respected by
+   gsettings, so the butler cannot override company policy.
+2. **Install needs root once:** user `tuxbutler`, broker and units are system parts. In a
+   company IT installs the package; a policy file owned by root (e.g. `/etc/tuxbutler/policy`)
+   sets which tiers exist on that machine: e.g. only `read` (diagnose, explain) plus butler,
+   no `change`/`confirm`/`elevated`. Not changeable by user or agent.
+3. **Without any install by IT** (pure user mode) the agent would run as the user and lose
+   the separation from the user's files. Needs a user-level sandbox; open whether that holds
+   on Ubuntu (unprivileged user namespaces are restricted by AppArmor since 24.04).
+4. **Helpdesk value:** read-only diagnose + "send this report to IT" instead of a ticket
+   saying "it doesn't work".
+5. **What a company will ask for:** own model endpoint (Bedrock/Vertex/Azure instead of a
+   personal account), no log text leaving the machine unfiltered, audit forwarding to their
+   SIEM, central rollout and config, a licence model.
+6. Not now: personal use first. Revisit after the app and U1/U2 exist.
