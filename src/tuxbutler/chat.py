@@ -11,7 +11,7 @@ import socket
 import sys
 import threading
 
-from .client import Client
+from .client import Client, access_hint
 
 CHAT_SOCK = "/run/tuxbutler/chat.sock"
 APPROVE_SOCK = "/run/tuxbutler/approve.sock"
@@ -23,8 +23,7 @@ def _connect(path: str) -> Client:
     try:
         return Client(path)
     except PermissionError:
-        sys.exit("No access: your account is not in the group tuxbutler-users "
-                 "(log out and in again after installing).")
+        sys.exit("No access: " + access_hint())
     except (FileNotFoundError, ConnectionRefusedError):
         sys.exit("The tuxbutler agent is not running.")
 

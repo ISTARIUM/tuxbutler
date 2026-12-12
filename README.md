@@ -38,7 +38,7 @@ rm -rf ~/tuxbutler && mkdir ~/tuxbutler \
   && sudo bash ~/tuxbutler/dev/laptop-test.sh
 ```
 
-Then log out and in again, sign the agent in once with `sudo tuxbutler-login` and chat with
+Then reboot, sign the agent in once with `sudo tuxbutler-login` and chat with
 `tuxbutler chat`.
 
 Undo: `sudo sh ~/tuxbutler/dev/uninstall.sh` (add `--purge` to delete the audit log)

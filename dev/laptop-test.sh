@@ -63,7 +63,7 @@ set -e
 echo
 if [ "$rc" -eq 0 ]; then
     echo "ALLE SICHERHEITSTESTS GRÜN." | tee -a "$LOG"
-    echo "Weiter: ab- und wieder anmelden, dann einmal 'sudo tuxbutler-login', dann 'tuxbutler chat'."
+    echo "Weiter: neu starten (Abmelden reicht unter Ubuntu oft nicht), dann einmal 'sudo tuxbutler-login', dann 'tuxbutler chat'."
 else
     echo "TESTS MIT FEHLERN (Code $rc). Bitte das Log schicken: $LOG" | tee -a "$LOG"
 fi

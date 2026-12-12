@@ -7,7 +7,7 @@ import json
 import sys
 
 from .brokerd import RUNDIR
-from .client import Client
+from .client import Client, access_hint
 
 APPROVE_SOCK = f"{RUNDIR}/approve.sock"
 
@@ -16,7 +16,7 @@ def _connect(path: str) -> Client:
     try:
         return Client(path)
     except PermissionError:
-        sys.exit("No access to the broker: your account is not in the group tuxbutler-users.")
+        sys.exit("No access: " + access_hint())
     except (FileNotFoundError, ConnectionRefusedError):
         sys.exit("The broker is not running.")
 

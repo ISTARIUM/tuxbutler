@@ -22,7 +22,7 @@ rm -rf ~/tuxbutler && mkdir ~/tuxbutler && wget -qO- https://gitlab.com/mymuc/tu
 sudo bash ~/tuxbutler/dev/laptop-test.sh
 ```
 
-Log out and in again, then once:
+Reboot (logging out is often not enough), then once:
 
 ```sh
 sudo tuxbutler-login
@@ -92,10 +92,12 @@ Install only, without tests (run from the repo directory):
 cd ~/tuxbutler && sudo sh dev/vm-setup.sh
 ```
 
-## 5. Log out and in again
+## 5. Reboot
 
 Your account was added to the group `tuxbutler-users`. That only takes effect after you log
-out and in again (or reboot). Until then `tuxbutler` cannot reach the broker or the agent.
+out and in again. On Ubuntu desktop logging out is often not enough (the terminal service
+survives it with the old groups), so **reboot** to be sure. Until then `tuxbutler` cannot reach
+the broker or the agent. Stopgap without reboot: `sg tuxbutler-users -c 'tuxbutler chat'`.
 
 ## 6. Sign the agent in to Claude
 
@@ -162,7 +164,8 @@ only removed if the setup installed them and nothing else depends on them.
 1. **"Nur Ubuntu 24.04"**: wrong Ubuntu version; only 24.04 is supported in the alpha.
 2. **"Per sudo aus deinem Benutzerkonto starten"**: run with `sudo` from your normal account,
    not from a root shell.
-3. **"No access … not in the group tuxbutler-users"**: log out and in again (step 5).
+3. **"No access …"**: the message says which case it is. Usually the session predates the
+   group change: reboot (step 5), or use `sg tuxbutler-users -c 'tuxbutler chat'` for now.
 4. **"The agent is not signed in to Claude yet"**: run `sudo tuxbutler-login` (step 6).
 5. **"Claude Code is not installed for the agent"**: the download during setup failed; check
    the internet connection and run the install again.

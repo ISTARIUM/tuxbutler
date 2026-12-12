@@ -2,11 +2,33 @@
 
 from __future__ import annotations
 
+import grp
 import itertools
+import os
+import pwd
 import socket
 from typing import Callable
 
 from .protocol import PROTOCOL_VERSION, decode, encode
+
+
+GROUP = "tuxbutler-users"
+
+
+def access_hint() -> str:
+    """Why a socket connect got EACCES, in words the user can act on."""
+    user = pwd.getpwuid(os.getuid()).pw_name
+    try:
+        g = grp.getgrnam(GROUP)
+    except KeyError:
+        return f"the group {GROUP} does not exist; tuxbutler is not installed."
+    if g.gr_gid in os.getgroups():
+        return f"your account is in {GROUP}, but the socket still refused you; check the install."
+    if user in g.gr_mem:
+        return (f"your account {user} is in {GROUP}, but this session started before that. "
+                f"Reboot (logging out is often not enough on Ubuntu), or for now run: "
+                f"sg {GROUP} -c 'tuxbutler chat'")
+    return f"your account {user} is not in the group {GROUP}: sudo usermod -aG {GROUP} {user}, then reboot."
 
 
 class Client:

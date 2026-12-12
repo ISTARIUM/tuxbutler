@@ -66,6 +66,6 @@ systemctl enable tuxbutler-brokerd.service tuxbutler-agentd.socket tuxbutler-age
 systemctl restart tuxbutler-brokerd.service
 systemctl restart tuxbutler-agentd.socket tuxbutler-agentd.service
 
-echo "Setup done. Log out and in again (group tuxbutler-users), then:"
+echo "Setup done. Reboot (group tuxbutler-users), then:"
 echo "  sudo tuxbutler-login     # once: sign the agent in to Claude"
 echo "  tuxbutler chat"
