@@ -7,10 +7,12 @@ Every isolation layer is tested on its own: each probe is reachable for the agen
 unless exactly the layer under test blocks it, and a control run proves that.
 """
 
+import grp
 import json
 import os
 import pwd
 import shutil
+import stat
 import subprocess
 import sys
 import textwrap
@@ -223,6 +225,18 @@ def test_2_service_status_shows_no_owner_processes(helper):
 def test_3_agent_cannot_reach_approve_socket(helper):
     res = agent_request(helper, RUNDIR / "approve.sock", type="pending")
     assert res.get("oserror") == "PermissionError" or res["result"]["type"] == "error"
+
+
+def test_3_agent_cannot_reach_chat_socket(helper):
+    # Otherwise the agent could start turns for itself.
+    res = agent_request(helper, RUNDIR / "chat.sock", type="hello", version=1)
+    assert res.get("oserror") == "PermissionError" or res["result"]["type"] == "error"
+
+
+def test_m2_chat_socket_is_owner_group_only():
+    st = (RUNDIR / "chat.sock").stat()
+    assert stat.S_IMODE(st.st_mode) == 0o660
+    assert grp.getgrgid(st.st_gid).gr_name == "tuxbutler-users"
 
 
 def test_3_confirm_does_not_run_without_approval(helper):

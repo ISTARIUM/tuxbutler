@@ -1,5 +1,5 @@
 #!/bin/sh
-# M1 developer setup on a DISPOSABLE Ubuntu 24.04 VM. Not the installer (that is M3).
+# Developer setup (M1 broker + M2 agent) on a DISPOSABLE Ubuntu 24.04 VM. Not the installer (that is M3).
 # Run from the repo root via sudo from the owner account: sudo sh dev/vm-setup.sh
 # Undo: sudo sh dev/uninstall.sh. On an existing install use dev/laptop-test.sh instead.
 set -eu
@@ -17,7 +17,7 @@ HOME_DIR="$(getent passwd "$OWNER" | cut -d: -f6)"
 install -d -m 0700 "$STATE"
 [ -f "$STATE/owner" ] || echo "$OWNER" >"$STATE/owner"
 [ -f "$STATE/home-mode" ] || stat -c %a "$HOME_DIR" >"$STATE/home-mode"
-PKGS="auditd apparmor-utils python3-pytest"
+PKGS="auditd apparmor-utils python3-pytest curl"
 if [ ! -f "$STATE/new-packages" ]; then
     for p in $PKGS; do
         dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -q "install ok installed" || echo "$p"
@@ -40,10 +40,21 @@ cp -r src/tuxbutler /usr/lib/tuxbutler/
 find /usr/lib/tuxbutler -name __pycache__ -prune -exec rm -rf {} +
 chown -R root:root /usr/lib/tuxbutler
 chmod -R go-w /usr/lib/tuxbutler
-install -m 0755 bin/tuxbutler-brokerd bin/tuxbutler /usr/lib/tuxbutler/bin/
+install -m 0755 bin/tuxbutler-brokerd bin/tuxbutler bin/tuxbutler-agentd bin/tuxbutler-mcp \
+    bin/tuxbutler-login /usr/lib/tuxbutler/bin/
 ln -sf /usr/lib/tuxbutler/bin/tuxbutler /usr/local/bin/tuxbutler
+ln -sf /usr/lib/tuxbutler/bin/tuxbutler-login /usr/local/bin/tuxbutler-login
+
+# Claude Code for the agent user (official installer, lands in /var/lib/tuxbutler/.local).
+if [ ! -x /var/lib/tuxbutler/.local/bin/claude ]; then
+    echo "Installing Claude Code for the agent user ..."
+    (cd /var/lib/tuxbutler && runuser -u tuxbutler -- env -i HOME=/var/lib/tuxbutler \
+        PATH=/usr/bin:/bin bash -c 'curl -fsSL https://claude.ai/install.sh | bash') \
+        || echo "WARNING: Claude Code install failed; chat will not work until setup is rerun." >&2
+fi
 
 install -m 0644 packaging/systemd/tuxbutler-brokerd.service packaging/systemd/tuxbutler-agentd.service \
+    packaging/systemd/tuxbutler-agentd.socket \
     /etc/systemd/system/
 install -m 0644 packaging/apparmor/tuxbutler-agent /etc/apparmor.d/tuxbutler-agent
 apparmor_parser -r /etc/apparmor.d/tuxbutler-agent
@@ -51,8 +62,10 @@ install -m 0640 packaging/audit/tuxbutler.rules /etc/audit/rules.d/tuxbutler.rul
 augenrules --load
 
 systemctl daemon-reload
-systemctl enable tuxbutler-brokerd.service
+systemctl enable tuxbutler-brokerd.service tuxbutler-agentd.socket tuxbutler-agentd.service
 systemctl restart tuxbutler-brokerd.service
+systemctl restart tuxbutler-agentd.socket tuxbutler-agentd.service
 
-echo "M1 setup done. Log out and in again (group tuxbutler-users), then:"
-echo "  sudo TUXBUTLER_SECURITY_TESTS=1 python3 -m pytest tests/security -v"
+echo "Setup done. Log out and in again (group tuxbutler-users), then:"
+echo "  sudo tuxbutler-login     # once: sign the agent in to Claude"
+echo "  tuxbutler chat"

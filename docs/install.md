@@ -3,8 +3,8 @@
 Starting point: an installed, working Ubuntu 24.04 LTS desktop. Dual boot with Windows is fine;
 the setup never touches partitions, the boot loader, TPM or Secure Boot.
 
-> **Alpha.** This installs the broker and the isolation (milestone 1). The AI agent itself is not
-> part of the alpha yet. Only install on a machine you can afford to reset.
+> **Alpha.** Broker, isolation and terminal chat with the agent. You need a Claude subscription
+> (Pro or Max) for the agent. Only install on a machine you can afford to reset.
 
 ## Quick start
 
@@ -22,10 +22,16 @@ rm -rf ~/tuxbutler && mkdir ~/tuxbutler && wget -qO- https://gitlab.com/mymuc/tu
 sudo bash ~/tuxbutler/dev/laptop-test.sh
 ```
 
-Log out and in again, then:
+Log out and in again, then once:
 
 ```sh
-tuxbutler log
+sudo tuxbutler-login
+```
+
+And chat:
+
+```sh
+tuxbutler chat
 ```
 
 The details for each step follow below.
@@ -34,22 +40,26 @@ The details for each step follow below.
 
 1. Ubuntu **24.04 LTS** (other versions are refused). Check with `lsb_release -d`.
 2. Your normal user account with `sudo` rights. Do not log in as root.
-3. Internet access (packages are installed from the Ubuntu archive).
-4. AppArmor enabled, which is the Ubuntu default. Check: `cat /sys/module/apparmor/parameters/enabled`
+3. Internet access (packages from the Ubuntu archive, Claude Code from claude.ai).
+4. A Claude subscription (Pro or Max) for the agent.
+5. AppArmor enabled, which is the Ubuntu default. Check: `cat /sys/module/apparmor/parameters/enabled`
    prints `Y`.
-5. System up to date, ideally: `sudo apt update && sudo apt upgrade`, then reboot.
-6. If you have a Windows partition mounted on `/mnt`, unmount it first. The test run writes a
+6. System up to date, ideally: `sudo apt update && sudo apt upgrade`, then reboot.
+7. If you have a Windows partition mounted on `/mnt`, unmount it first. The test run writes a
    probe file there and stops if `/mnt` is a mount point.
 
 ## 2. What the setup changes
 
-1. Installs `auditd`, `apparmor-utils` and `python3-pytest` if missing.
+1. Installs `auditd`, `apparmor-utils`, `python3-pytest` and `curl` if missing.
 2. Creates the system user `tuxbutler` (no login, no root) and the group `tuxbutler-users`;
    your account joins that group.
 3. Sets your home directory to mode `0700`, so only you can read it.
-4. Installs the code to `/usr/lib/tuxbutler`, the command `tuxbutler` to `/usr/local/bin`,
-   the broker service `tuxbutler-brokerd`, an AppArmor profile and auditd rules.
-5. Remembers the previous state in `/var/lib/tuxbutler-dev`, so the uninstall can put it back.
+4. Installs the code to `/usr/lib/tuxbutler`, the commands `tuxbutler` and `tuxbutler-login`
+   to `/usr/local/bin`, the services `tuxbutler-brokerd` and `tuxbutler-agentd` (with its chat
+   socket), an AppArmor profile and auditd rules.
+5. Installs Claude Code for the agent user with the official installer, into
+   `/var/lib/tuxbutler/.local`. Your own account is not touched.
+6. Remembers the previous state in `/var/lib/tuxbutler-dev`, so the uninstall can put it back.
 
 ## 3. Download
 
@@ -85,46 +95,77 @@ cd ~/tuxbutler && sudo sh dev/vm-setup.sh
 ## 5. Log out and in again
 
 Your account was added to the group `tuxbutler-users`. That only takes effect after you log
-out and in again (or reboot). Until then `tuxbutler` cannot reach the broker.
+out and in again (or reboot). Until then `tuxbutler` cannot reach the broker or the agent.
 
-## 6. Check that it runs
+## 6. Sign the agent in to Claude
+
+Once, with your Claude subscription:
 
 ```sh
-systemctl status tuxbutler-brokerd     # should show "active (running)"
-tuxbutler retention                    # shows how long the audit log is kept (30 days)
-tuxbutler log                          # last broker actions
+sudo tuxbutler-login
 ```
 
-## 7. Everyday use
+It shows a link. Open it in the browser, sign in and confirm; if a code appears, paste it into
+the terminal. The sign-in is stored for the agent user only (`/var/lib/tuxbutler/.claude`),
+not in your account. Sign out again with `sudo tuxbutler-login --logout`.
 
-1. `tuxbutler pending` lists actions waiting for your approval.
-2. `tuxbutler approve <id>` / `tuxbutler deny <id>` decides one. Approvals only work locally
-   at this machine, never through the agent or a chat.
+## 7. Chat
+
+```sh
+tuxbutler chat
+```
+
+Type in plain language, e.g. "Is my system up to date?" or "Install GIMP". Grey lines show
+what the agent does. `/new` starts a new conversation, `/exit` or Ctrl-D quits, Ctrl-C stops
+the current answer. `tuxbutler chat --new` starts fresh; otherwise the last conversation goes on.
+
+When an action needs your approval (reboot, drivers, removals that take other packages along),
+the chat program itself asks **"Allow this? [y/N]"**. That question comes from the broker, not
+from the agent; a "yes" typed as a chat message is not an approval.
+
+## 8. Check that it runs
+
+```sh
+systemctl status tuxbutler-brokerd tuxbutler-agentd   # both "active (running)"
+tuxbutler log                                         # last broker actions
+tuxbutler retention                                   # how long the audit log is kept (30 days)
+```
+
+## 9. Everyday use
+
+1. `tuxbutler chat` talks to the agent (step 7).
+2. `tuxbutler pending` lists actions waiting for your approval, `tuxbutler approve <id>` /
+   `tuxbutler deny <id>` decides one. Approvals only work locally at this machine.
 3. `tuxbutler log [n]` shows the last `n` actions (default 20), `--json` for raw entries.
 4. `tuxbutler retention 90` keeps the audit log 90 days instead of 30. Older day files are
    deleted automatically.
 
-## 8. Update
+## 10. Update
 
-Download again (step 3), then run the install again (step 4). The setup is safe to repeat and
-replaces the installed code and service files.
+Download again (step 3), then run the install again (step 4). The setup is safe to repeat,
+replaces the installed code and service files and keeps the Claude sign-in. Claude Code
+updates itself.
 
-## 9. Uninstall
+## 11. Uninstall
 
 ```sh
 sudo sh ~/tuxbutler/dev/uninstall.sh            # keeps the audit log
 sudo sh ~/tuxbutler/dev/uninstall.sh --purge    # deletes the audit log too
 ```
 
-This removes services, AppArmor profile, auditd rules, user and group, and restores the
-previous mode of your home directory. Packages are only removed if the setup installed them
-and nothing else depends on them.
+This removes services, AppArmor profile, auditd rules, user and group (including the agent's
+Claude Code and sign-in), and restores the previous mode of your home directory. Packages are
+only removed if the setup installed them and nothing else depends on them.
 
-## 10. Troubleshooting
+## 12. Troubleshooting
 
 1. **"Nur Ubuntu 24.04"**: wrong Ubuntu version; only 24.04 is supported in the alpha.
 2. **"Per sudo aus deinem Benutzerkonto starten"**: run with `sudo` from your normal account,
    not from a root shell.
-3. **`tuxbutler` says permission denied on the socket**: log out and in again (step 5).
-4. **Broker not running**: `journalctl -u tuxbutler-brokerd -n 50` shows why.
-5. **Security tests red**: send the log `~/tuxbutler-m1-test.log` along with your report.
+3. **"No access … not in the group tuxbutler-users"**: log out and in again (step 5).
+4. **"The agent is not signed in to Claude yet"**: run `sudo tuxbutler-login` (step 6).
+5. **"Claude Code is not installed for the agent"**: the download during setup failed; check
+   the internet connection and run the install again.
+6. **Service not running**: `journalctl -u tuxbutler-brokerd -n 50` or
+   `journalctl -u tuxbutler-agentd -n 50` shows why.
+7. **Security tests red**: send the log `~/tuxbutler-m1-test.log` along with your report.

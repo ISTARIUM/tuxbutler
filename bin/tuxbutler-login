@@ -1,0 +1,35 @@
+#!/bin/bash
+# Signs the agent (user tuxbutler) in to Claude with the owner's subscription (spec §11.1).
+# The credentials end up in /var/lib/tuxbutler/.claude, readable only by the agent user.
+# Run: sudo tuxbutler-login        Sign out: sudo tuxbutler-login --logout
+set -euo pipefail
+
+[ "$(id -u)" -eq 0 ] || { echo "Bitte mit sudo starten: sudo tuxbutler-login" >&2; exit 1; }
+AGENT_HOME=/var/lib/tuxbutler
+CLAUDE="$AGENT_HOME/.local/bin/claude"
+[ -x "$CLAUDE" ] || { echo "Claude Code fehlt für den Agenten. Setup erneut ausführen." >&2; exit 1; }
+
+as_agent() {
+    cd "$AGENT_HOME"
+    runuser -u tuxbutler -- env -i HOME="$AGENT_HOME" USER=tuxbutler LANG="${LANG:-C.UTF-8}" \
+        TERM="${TERM:-xterm}" PATH="$AGENT_HOME/.local/bin:/usr/bin:/bin" "$CLAUDE" "$@"
+}
+
+if [ "${1:-}" = --logout ]; then
+    as_agent auth logout
+    exit
+fi
+
+cat <<'EOF'
+Anmeldung des tuxbutler-Agenten bei Claude (dein Claude-Abo).
+Gleich erscheint ein Link. Öffne ihn im Browser, melde dich an und bestätige.
+Falls danach ein Code angezeigt wird: hier einfügen und Enter drücken.
+EOF
+as_agent auth login --claudeai
+echo
+if as_agent auth status 2>/dev/null | grep -q '"loggedIn": *true'; then
+    echo "Angemeldet. Jetzt chatten mit:  tuxbutler chat"
+else
+    echo "Anmeldung nicht bestätigt. Bitte erneut versuchen: sudo tuxbutler-login" >&2
+    exit 1
+fi

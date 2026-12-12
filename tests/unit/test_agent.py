@@ -1,0 +1,307 @@
+"""M2: tool mapping, MCP server, agentd chat socket and the Claude Code backend."""
+
+import asyncio
+import io
+import json
+import os
+import re
+import stat
+import sys
+
+from conftest import APPROVER_GID, FakePolicy, FakeRunner
+
+from tuxbutler import agentd, tools
+from tuxbutler.actions import ACTIONS
+from tuxbutler.agentd import Agent, ClaudeCode, listen_socket, serve
+from tuxbutler.audit import AuditLog
+from tuxbutler.broker import Broker
+from tuxbutler.brokerd import start_servers
+from tuxbutler.chat import show
+from tuxbutler.client import Client
+from tuxbutler.mcp import Server
+
+ME = os.getuid()
+
+
+class Approver(FakePolicy):
+    """The test process is in the owner group."""
+
+    def groups_of(self, uid):
+        return [APPROVER_GID] if uid == ME else []
+
+
+# --- tools --------------------------------------------------------------------
+def test_every_action_is_a_described_tool():
+    listed = {t["name"]: t for t in tools.tool_list()}
+    assert set(listed) == {tools.tool_name(n) for n in [*ACTIONS, "audit.retention"]}
+    for name, t in listed.items():
+        assert re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name)
+        assert t["description"] and t["inputSchema"]["additionalProperties"] is False
+        assert tools.action_for(name) is not None
+
+
+def test_tool_schema_and_tier_note():
+    t = {t["name"]: t for t in tools.tool_list()}
+    assert t["log_system"]["inputSchema"]["properties"]["lines"]["type"] == "integer"
+    assert t["pkg_install"]["inputSchema"]["properties"]["source"]["enum"] == ["apt", "flatpak", "snap"]
+    assert t["pkg_install"]["inputSchema"]["required"] == ["name", "source"]
+    assert "approves" in t["power_reboot"]["description"]
+    assert "approves" in t["pkg_remove"]["description"]  # removal tier depends on args
+    assert "approves" not in t["pkg_search"]["description"]
+
+
+# --- MCP server ---------------------------------------------------------------
+def _rpc(server, *msgs):
+    out = io.StringIO()
+    server.serve(io.StringIO("".join(json.dumps(m) + "\n" for m in msgs) + "garbage\n"), out)
+    return [json.loads(line) for line in out.getvalue().splitlines()]
+
+
+def test_mcp_handshake_and_list(tmp_path):
+    replies = _rpc(Server(str(tmp_path / "none.sock")),
+                   {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                    "params": {"protocolVersion": "2025-03-26"}},
+                   {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                   {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+                   {"jsonrpc": "2.0", "id": 3, "method": "resources/list"})
+    assert [r.get("id") for r in replies] == [1, 2, 3, None]
+    assert replies[0]["result"]["protocolVersion"] == "2025-03-26"
+    assert len(replies[1]["result"]["tools"]) == len(ACTIONS) + 1
+    assert replies[2]["error"]["code"] == -32601
+    assert replies[3]["error"]["code"] == -32700
+
+
+def test_mcp_without_broker_reports_error(tmp_path):
+    res = Server(str(tmp_path / "none.sock")).call_tool("pkg_search", {"query": "gimp"})
+    assert res["isError"] and "broker not reachable" in res["content"][0]["text"]
+    assert Server(str(tmp_path / "x")).call_tool("rm_rf", {})["isError"]
+
+
+def test_mcp_calls_go_through_the_broker(tmp_path):
+    runner = FakeRunner(output="gimp 2.10")
+
+    async def scenario():
+        broker = Broker(AuditLog(str(tmp_path / "audit")), FakePolicy(ME, APPROVER_GID), runner=runner)
+        servers = await start_servers(broker, str(tmp_path))
+        try:
+            srv = Server(str(tmp_path / "broker.sock"))
+            ok = await asyncio.to_thread(srv.call_tool, "pkg_search", {"query": "gimp"})
+            bad = await asyncio.to_thread(srv.call_tool, "pkg_search", {"query": "-o x"})
+            return ok, bad, broker.audit.tail(10)
+        finally:
+            for s in servers:
+                s.close()
+
+    ok, bad, records = asyncio.run(scenario())
+    assert not ok["isError"] and "gimp 2.10" in ok["content"][0]["text"]
+    assert bad["isError"] and "rejected" in bad["content"][0]["text"]
+    assert {r["action"] for r in records} == {"pkg.search"}
+
+
+# --- agentd -------------------------------------------------------------------
+class FakeBackend:
+    name = "fake"
+
+    def __init__(self, delay=0.0):
+        self.calls, self.delay, self.cancelled = [], delay, False
+
+    async def status(self):
+        return {"installed": True, "logged_in": True}
+
+    async def turn(self, text, session, emit):
+        self.calls.append((text, session))
+        await emit({"event": "tool", "tool": "mcp__tuxbutler__pkg_search", "input": {"query": text}})
+        try:
+            await asyncio.sleep(self.delay)
+        except asyncio.CancelledError:
+            self.cancelled = True
+            raise
+        await emit({"event": "text", "text": f"echo {text}"})
+        return f"s{len(self.calls)}"
+
+
+def run_agent(tmp_path, policy, fn, backend=None):
+    backend = backend or FakeBackend()
+    path = str(tmp_path / "chat.sock")
+
+    async def scenario():
+        agent = Agent(backend, policy, str(tmp_path))
+        server = await serve(agent, listen_socket(path))
+        try:
+            return await asyncio.to_thread(fn, path, agent)
+        finally:
+            server.close()
+    return asyncio.run(scenario()), backend
+
+
+def test_chat_streams_and_resumes_per_owner(tmp_path):
+    def flow(path, agent):
+        events = []
+        with Client(path, timeout=5) as c:
+            hello = c.hello()
+            st = c.request("status")
+            r1 = c.request("chat", on_event=events.append, text="hi")
+            r2 = c.request("chat", text="again")
+            c.request("new")
+            r3 = c.request("chat", text="fresh")
+        return hello, st, r1, r2, r3, events
+
+    (hello, st, r1, r2, r3, events), backend = run_agent(tmp_path, Approver(ME + 1, APPROVER_GID), flow)
+    assert hello["server"] == "tuxbutler-agentd" and st["logged_in"]
+    assert [r["status"] for r in (r1, r2, r3)] == ["ok"] * 3
+    assert [e["event"] for e in events] == ["tool", "text"] and events[1]["text"] == "echo hi"
+    assert backend.calls == [("hi", None), ("again", "s1"), ("fresh", None)]
+    saved = json.load(open(tmp_path / "sessions.json"))
+    assert saved == {str(ME): "s3"}
+    assert stat.S_IMODE(os.stat(tmp_path / "sessions.json").st_mode) == 0o600
+    assert stat.S_IMODE(os.stat(tmp_path / "chat.sock").st_mode) == 0o660
+
+
+def test_chat_refuses_strangers_and_the_agent(tmp_path):
+    def flow(path, agent):
+        with Client(path, timeout=5) as c:
+            return c.hello()
+
+    class Stranger(FakePolicy):
+        def groups_of(self, uid):
+            return []
+
+    stranger, _ = run_agent(tmp_path, Stranger(ME + 1, APPROVER_GID), flow)
+    assert stranger["type"] == "error" and stranger["error"] == "not allowed"
+    (tmp_path / "chat.sock").unlink()
+    agent_self, _ = run_agent(tmp_path, Approver(ME, APPROVER_GID), flow)
+    assert agent_self["type"] == "error"
+
+
+def test_chat_rejects_bad_text(tmp_path):
+    def flow(path, agent):
+        with Client(path, timeout=5) as c:
+            return [c.request("chat", text=t) for t in ("", "x" * (agentd.MAX_TEXT + 1))] + \
+                   [c.request("chat", text=5), c.request("bogus")]
+
+    res, backend = run_agent(tmp_path, Approver(ME + 1, APPROVER_GID), flow)
+    assert all(r["type"] == "error" for r in res) and backend.calls == []
+
+
+def test_second_chat_is_busy_and_disconnect_cancels(tmp_path):
+    def flow(path, agent):
+        import socket
+        import time
+        c1 = Client(path, timeout=5)
+        c1.f.write(b'{"id":1,"type":"chat","text":"long"}\n')
+        c1.f.flush()
+        time.sleep(0.3)
+        with Client(path, timeout=5) as c2:
+            busy = c2.request("chat", text="me too")
+        c1.sock.shutdown(socket.SHUT_WR)  # what Ctrl-C in `tuxbutler chat` does
+        time.sleep(0.3)
+        c1.close()
+        agent.backend.delay = 0
+        with Client(path, timeout=5) as c3:
+            after = c3.request("chat", text="next")
+        return busy, after
+
+    (busy, after), backend = run_agent(tmp_path, Approver(ME + 1, APPROVER_GID), flow,
+                                       FakeBackend(delay=30))
+    assert busy["status"] == "busy"
+    assert backend.cancelled
+    assert after["status"] == "ok"
+
+
+# --- Claude Code backend ---------------------------------------------------------
+FAKE_CLAUDE = r'''#!/usr/bin/env python3
+import json, sys
+args = sys.argv[1:]
+if args[:2] == ["auth", "status"]:
+    print(json.dumps({"loggedIn": True})); sys.exit(0)
+prompt = sys.stdin.read()
+open(sys.argv[0] + ".args", "w").write(json.dumps(args))
+def out(o): print(json.dumps(o), flush=True)
+out({"type": "system", "subtype": "init", "session_id": "abc"})
+if prompt == "crash":
+    print("boom", file=sys.stderr); sys.exit(3)
+out({"type": "assistant", "message": {"content": [
+    {"type": "tool_use", "name": "mcp__tuxbutler__disk_usage", "input": {}},
+    {"type": "text", "text": "Plenty of space."}]}})
+print("not json")
+out({"type": "result", "subtype": "success", "is_error": prompt == "fail",
+     "result": "Not logged in", "session_id": "abc"})
+'''
+
+
+def fake_claude(tmp_path):
+    p = tmp_path / "claude"
+    p.write_text(FAKE_CLAUDE.replace("/usr/bin/env python3", sys.executable))
+    p.chmod(0o755)
+    return ClaudeCode(str(p), str(tmp_path), mcp_bin="/x/tuxbutler-mcp", model="sonnet")
+
+
+def _turn(backend, text, session=None):
+    events = []
+
+    async def emit(ev):
+        events.append(ev)
+    return asyncio.run(backend.turn(text, session, emit)), events
+
+
+def test_claude_turn_parses_stream(tmp_path):
+    b = fake_claude(tmp_path)
+    session, events = _turn(b, "disk?", "prev")
+    assert session == "abc"
+    assert events == [{"event": "tool", "tool": "mcp__tuxbutler__disk_usage", "input": {}},
+                      {"event": "text", "text": "Plenty of space."}]
+    args = json.loads((tmp_path / "claude.args").read_text())
+    assert args[args.index("--resume") + 1] == "prev" and "--strict-mcp-config" in args
+    assert args[args.index("--model") + 1] == "sonnet"
+    tools_given = args[args.index("--tools") + 1:args.index("--allowedTools")]
+    assert not {"Edit", "Write", "NotebookEdit"} & set(tools_given)
+    mcp = json.loads(args[args.index("--mcp-config") + 1])
+    assert mcp == {"mcpServers": {"tuxbutler": {"command": "/x/tuxbutler-mcp", "args": []}}}
+
+
+def test_claude_turn_errors_reach_the_user(tmp_path):
+    b = fake_claude(tmp_path)
+    _, events = _turn(b, "fail")
+    assert events[-1] == {"event": "error", "text": "Not logged in"}
+    _, events = _turn(b, "crash")
+    assert events[-1]["event"] == "error" and "exit 3" in events[-1]["text"] and "boom" in events[-1]["text"]
+
+
+def test_claude_status(tmp_path):
+    assert asyncio.run(fake_claude(tmp_path).status()) == {"installed": True, "logged_in": True}
+    missing = ClaudeCode(str(tmp_path / "nope"), str(tmp_path))
+    assert asyncio.run(missing.status()) == {"installed": False, "logged_in": False}
+
+
+def test_chat_display(capsys):
+    show({"event": "tool", "tool": "mcp__tuxbutler__pkg_install", "input": {"name": "gimp"}})
+    show({"event": "tool", "tool": "Bash", "input": {"command": "uname -a"}})
+    show({"event": "text", "text": "Done."})
+    out = capsys.readouterr().out
+    assert "pkg_install" in out and "mcp__" not in out and "shell: uname -a" in out and "Done." in out
+
+
+def test_chat_asks_the_owner_for_pending_approvals(tmp_path, monkeypatch):
+    from conftest import AGENT
+    from tuxbutler.chat import Approvals
+    asked = []
+    monkeypatch.setattr("builtins.input", lambda prompt="": asked.append(prompt) or "j")
+
+    async def scenario():
+        broker = Broker(AuditLog(str(tmp_path / "audit")), Approver(AGENT.uid, APPROVER_GID),
+                        runner=FakeRunner())
+        servers = await start_servers(broker, str(tmp_path))
+        try:
+            call = asyncio.create_task(broker.call(AGENT, "hw.driver_install", {}))
+            while not broker.pending:
+                await asyncio.sleep(0.01)
+            ap = Approvals(str(tmp_path / "approve.sock"))
+            await asyncio.to_thread(ap.check)
+            await asyncio.to_thread(ap.check)  # asked once only
+            return await asyncio.wait_for(call, 5)
+        finally:
+            for s in servers:
+                s.close()
+
+    assert asyncio.run(scenario())["status"] == "ok"
+    assert len(asked) == 1

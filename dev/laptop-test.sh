@@ -1,5 +1,5 @@
 #!/bin/bash
-# M1 test run on an EXISTING Ubuntu 24.04 install (e.g. the Linux side of a dual boot):
+# Test run (M1 broker + M2 agent) on an EXISTING Ubuntu 24.04 install (e.g. the Linux side of a dual boot):
 # checks, dev/vm-setup.sh, security tests 1-4, log file in the owner's home.
 # Touches no partition, boot entry, TPM or Secure Boot. Undo: sudo sh dev/uninstall.sh
 # Run: sudo bash dev/laptop-test.sh   (add --yes to skip the question)
@@ -24,7 +24,8 @@ tuxbutler M1 Testlauf auf diesem System. Das passiert:
   2. Legt den Systembenutzer 'tuxbutler' und die Gruppe 'tuxbutler-users' an
   3. Setzt dein Home $HOME_DIR auf 0700 (nur du hast Zugriff)
   4. Installiert den Broker-Dienst, ein AppArmor-Profil und auditd-Regeln
-  5. Führt die Sicherheitstests 1-4 aus, Log: $LOG
+  5. Installiert Claude Code für den Agenten und den Chat-Dienst
+  6. Führt die Sicherheitstests 1-4 aus, Log: $LOG
 Partitionen, Bootloader, TPM und Secure Boot bleiben unberührt.
 Rückgängig: sudo sh dev/uninstall.sh
 EOF
@@ -49,6 +50,9 @@ if ! sh dev/vm-setup.sh 2>&1 | tee -a "$LOG"; then
 fi
 echo "=== broker" >>"$LOG"
 systemctl --no-pager status tuxbutler-brokerd.service 2>&1 | head -5 >>"$LOG" || true
+echo "=== agent" >>"$LOG"
+systemctl --no-pager status tuxbutler-agentd.service 2>&1 | head -5 >>"$LOG" || true
+echo "claude: $(cd / && runuser -u tuxbutler -- env HOME=/var/lib/tuxbutler /var/lib/tuxbutler/.local/bin/claude --version 2>&1 || echo fehlt)" >>"$LOG"
 
 echo "=== security tests" | tee -a "$LOG"
 set +e
@@ -59,6 +63,7 @@ set -e
 echo
 if [ "$rc" -eq 0 ]; then
     echo "ALLE SICHERHEITSTESTS GRÜN." | tee -a "$LOG"
+    echo "Weiter: ab- und wieder anmelden, dann einmal 'sudo tuxbutler-login', dann 'tuxbutler chat'."
 else
     echo "TESTS MIT FEHLERN (Code $rc). Bitte das Log schicken: $LOG" | tee -a "$LOG"
 fi

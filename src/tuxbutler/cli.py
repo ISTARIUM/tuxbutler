@@ -1,4 +1,4 @@
-"""tuxbutler: owner CLI. M1: approvals and audit log over approve.sock."""
+"""tuxbutler: owner CLI. Chat over chat.sock; approvals and audit log over approve.sock."""
 
 from __future__ import annotations
 
@@ -102,7 +102,12 @@ def main(argv=None) -> int:
     p.add_argument("--json", action="store_true")
     p = sub.add_parser("retention", help="show or set how many days the audit log is kept")
     p.add_argument("days", nargs="?", type=int)
+    p = sub.add_parser("chat", help="chat with the agent in this terminal")
+    p.add_argument("--new", action="store_true", help="start a new conversation")
     a = ap.parse_args(argv)
+    if a.cmd == "chat":
+        from .chat import run
+        return run(new=a.new)
     handler = {"pending": cmd_pending, "approve": cmd_decide, "deny": cmd_decide, "log": cmd_log,
                "retention": cmd_retention}
     with _connect(a.socket) as c:

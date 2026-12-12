@@ -3,7 +3,8 @@
 An AI agent that administers a Linux desktop for people without Linux knowledge
 (installs, settings, maintenance) without access to their personal data.
 
-> **Alpha (0.1.0a1).** Broker and isolation (milestone 1) are in place, the AI agent follows.
+> **Alpha (0.1.0a1).** Broker, isolation and terminal chat with the agent (needs a Claude
+> subscription). Snapshots, installer and Matrix chat follow.
 > Not ready for everyday use; only install it on a machine you can afford to reset.
 > Specification: [`docs/spec.md`](docs/spec.md).
 
@@ -31,13 +32,16 @@ The broker keeps its audit log for 30 days. `tuxbutler retention` shows the peri
 `tuxbutler retention 90` changes it; `tuxbutler log` shows the last entries.
 
 ```sh
-rm -rf ~/tuxbutler-test && mkdir ~/tuxbutler-test \
-  && curl -fsSL https://gitlab.com/mymuc/tuxbutler/-/archive/main/tuxbutler-main.tar.gz \
-   | tar xz -C ~/tuxbutler-test --strip-components=1 \
-  && sudo bash ~/tuxbutler-test/dev/laptop-test.sh
+rm -rf ~/tuxbutler && mkdir ~/tuxbutler \
+  && wget -qO- https://gitlab.com/mymuc/tuxbutler/-/archive/main/tuxbutler-main.tar.gz \
+   | tar xz -C ~/tuxbutler --strip-components=1 \
+  && sudo bash ~/tuxbutler/dev/laptop-test.sh
 ```
 
-Undo: `sudo sh ~/tuxbutler-test/dev/uninstall.sh` (add `--purge` to delete the audit log)
+Then log out and in again, sign the agent in once with `sudo tuxbutler-login` and chat with
+`tuxbutler chat`.
+
+Undo: `sudo sh ~/tuxbutler/dev/uninstall.sh` (add `--purge` to delete the audit log)
 
 ## Licence
 

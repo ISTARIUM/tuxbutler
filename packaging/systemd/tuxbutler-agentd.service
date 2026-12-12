@@ -1,13 +1,17 @@
 [Unit]
 Description=tuxbutler agent (no root, no access to user data)
 Documentation=https://gitlab.com/mymuc/tuxbutler
-After=tuxbutler-brokerd.service
+After=tuxbutler-brokerd.service tuxbutler-agentd.socket
 Wants=tuxbutler-brokerd.service
+Requires=tuxbutler-agentd.socket
 
 [Service]
 Type=simple
-# M2: the agent daemon. The sandbox below is already in force and tested (spec §14 test 1).
+# Chat socket comes from tuxbutler-agentd.socket; one Claude Code process per chat turn.
 ExecStart=/usr/lib/tuxbutler/bin/tuxbutler-agentd
+Environment=PATH=/var/lib/tuxbutler/.local/bin:/usr/local/bin:/usr/bin:/bin
+# Ends a running turn; Claude Code and its MCP child go with the cgroup.
+KillMode=control-group
 Restart=on-failure
 User=tuxbutler
 Group=tuxbutler

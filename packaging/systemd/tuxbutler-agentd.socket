@@ -1,0 +1,13 @@
+[Unit]
+Description=tuxbutler chat socket (owner group only)
+Documentation=https://gitlab.com/mymuc/tuxbutler
+
+[Socket]
+ListenStream=/run/tuxbutler/chat.sock
+SocketUser=root
+SocketGroup=tuxbutler-users
+SocketMode=0660
+# The agent checks SO_PEERCRED again: only tuxbutler-users, never the agent itself.
+
+[Install]
+WantedBy=sockets.target

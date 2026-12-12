@@ -1,0 +1,163 @@
+"""`tuxbutler chat`: terminal chat with the agent over chat.sock (spec §4.3).
+
+While the agent works, this program watches approve.sock itself and asks the owner
+directly. The agent never sees or answers that question.
+"""
+
+from __future__ import annotations
+
+import json
+import socket
+import sys
+import threading
+
+from .client import Client
+
+CHAT_SOCK = "/run/tuxbutler/chat.sock"
+APPROVE_SOCK = "/run/tuxbutler/approve.sock"
+DIM, BOLD, RESET = ("\033[2m", "\033[1m", "\033[0m") if sys.stdout.isatty() else ("", "", "")
+HELP = "Type your message. /new starts a new conversation, /exit or Ctrl-D quits."
+
+
+def _connect(path: str) -> Client:
+    try:
+        return Client(path)
+    except PermissionError:
+        sys.exit("No access: your account is not in the group tuxbutler-users "
+                 "(log out and in again after installing).")
+    except (FileNotFoundError, ConnectionRefusedError):
+        sys.exit("The tuxbutler agent is not running.")
+
+
+def _short(value, n=80) -> str:
+    s = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+    return s if len(s) <= n else s[:n - 1] + "…"
+
+
+def show(ev: dict) -> None:
+    kind = ev.get("event")
+    if kind == "text":
+        print(f"\n{ev['text']}", flush=True)
+    elif kind == "tool":
+        name, inp = str(ev.get("tool")), ev.get("input") or {}
+        if name.startswith("mcp__tuxbutler__"):
+            line = f"{name[16:]} {_short(inp)}" if inp else name[16:]
+        elif name == "Bash":
+            line = f"shell: {_short(inp.get('command', ''))}"
+        else:
+            line = f"{name} {_short(inp)}"
+        print(f"{DIM}  · {line}{RESET}", flush=True)
+    elif kind == "error":
+        print(f"  ! {ev.get('text')}", flush=True)
+
+
+def _args(args: dict) -> str:
+    return " ".join(f"{k}={v}" for k, v in (args or {}).items() if v is not None)
+
+
+class Approvals:
+    """Asks the owner about new pending broker requests, on this terminal."""
+
+    def __init__(self, path: str = APPROVE_SOCK):
+        self.path, self.seen, self.client = path, set(), None
+
+    def check(self) -> None:
+        try:
+            if self.client is None:
+                self.client = Client(self.path, timeout=5)
+            items = self.client.request("pending").get("pending", [])
+        except OSError:
+            self.client = None
+            return
+        for p in items:
+            if p["request"] in self.seen:
+                continue
+            self.seen.add(p["request"])
+            print(f"\n{BOLD}Approval needed:{RESET} {p['action']} {_args(p['args'])}")
+            answer = input(f"{BOLD}Allow this? [y/N] {RESET}").strip().lower()
+            ok = answer in ("y", "yes", "j", "ja")
+            res = self.client.request("approve" if ok else "deny", request=p["request"])
+            print(f"{DIM}  → {res.get('status', res.get('error'))}{RESET}", flush=True)
+
+
+def turn(c: Client, text: str, approvals: Approvals, path: str = CHAT_SOCK) -> Client:
+    """Send one message and wait for the answer, asking approvals meanwhile."""
+    box: dict = {}
+
+    def run():
+        try:
+            box["res"] = c.request("chat", on_event=show, text=text)
+        except (OSError, ValueError) as e:
+            box["err"] = e
+
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    try:
+        while t.is_alive():
+            t.join(1.0)
+            if t.is_alive():
+                approvals.check()
+    except KeyboardInterrupt:
+        # Closing our side ends the turn on the agent; start a fresh connection.
+        try:
+            c.sock.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+        t.join(10)
+        c.close()
+        print("\n(cancelled)")
+        return _ready(_connect(path))
+    res = box.get("res") or {}
+    status = res.get("status")
+    if "err" in box:
+        print(f"  ! connection lost: {box['err']}")
+        return _ready(_connect(path))
+    if status == "busy":
+        print("  ! The agent is busy with another chat. Try again in a moment.")
+    elif res.get("type") == "error" or status not in ("ok", None):
+        print(f"  ! {res.get('error') or status}")
+    return c
+
+
+def _ready(c: Client) -> Client:
+    hello = c.hello()
+    if hello.get("type") != "hello":
+        sys.exit(f"Agent refused the connection: {hello.get('error')}")
+    return c
+
+
+def run(new: bool = False, path: str = CHAT_SOCK, approve_path: str = APPROVE_SOCK) -> int:
+    c = _ready(_connect(path))
+    st = c.request("status")
+    if not st.get("installed"):
+        print("Claude Code is not installed for the agent. Run the setup again.")
+        return 1
+    if not st.get("logged_in"):
+        print("The agent is not signed in to Claude yet. Run once:  sudo tuxbutler-login")
+        return 1
+    if new:
+        c.request("new")
+    try:
+        import readline  # noqa: F401  line editing for input()
+    except ImportError:
+        pass
+    approvals = Approvals(approve_path)
+    print(f"{BOLD}tuxbutler{RESET} chat. {HELP}")
+    while True:
+        try:
+            text = input(f"\n{BOLD}you>{RESET} ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return 0
+        if not text:
+            continue
+        if text in ("/exit", "/quit"):
+            return 0
+        if text == "/new":
+            c.request("new")
+            print("New conversation.")
+            continue
+        if text == "/help":
+            print(HELP)
+            continue
+        c = turn(c, text, approvals, path)

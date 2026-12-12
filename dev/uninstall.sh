@@ -10,8 +10,9 @@ PURGE=0
 [ "${1:-}" = --purge ] && PURGE=1
 STATE=/var/lib/tuxbutler-dev
 
-systemctl disable --now tuxbutler-agentd.service tuxbutler-brokerd.service 2>/dev/null
-rm -f /etc/systemd/system/tuxbutler-brokerd.service /etc/systemd/system/tuxbutler-agentd.service
+systemctl disable --now tuxbutler-agentd.service tuxbutler-agentd.socket tuxbutler-brokerd.service 2>/dev/null
+rm -f /etc/systemd/system/tuxbutler-brokerd.service /etc/systemd/system/tuxbutler-agentd.service \
+    /etc/systemd/system/tuxbutler-agentd.socket
 systemctl daemon-reload
 
 if [ -f /etc/apparmor.d/tuxbutler-agent ]; then
@@ -32,12 +33,13 @@ else
     echo "Audit log kept in /var/log/tuxbutler (delete with --purge)."
 fi
 rm -rf /run/tuxbutler /run/tuxbutler-test /var/lib/tuxbutler-broker
-rm -f /usr/local/bin/tuxbutler
+rm -f /usr/local/bin/tuxbutler /usr/local/bin/tuxbutler-login
 rm -rf /usr/lib/tuxbutler
 
 id tuxbutler >/dev/null 2>&1 && userdel tuxbutler
 getent group tuxbutler >/dev/null && groupdel tuxbutler
 getent group tuxbutler-users >/dev/null && groupdel tuxbutler-users
+# The agent home holds Claude Code and its sign-in; both go.
 rm -rf /var/lib/tuxbutler
 rm -rf /home/.tuxbutler-probe-shared /mnt/.tuxbutler-probe-shared
 
@@ -61,4 +63,4 @@ if [ -s "$STATE/new-packages" ]; then
 fi
 rm -rf "$STATE"
 
-echo "tuxbutler M1 dev install removed."
+echo "tuxbutler dev install removed."

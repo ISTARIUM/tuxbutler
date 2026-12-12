@@ -81,8 +81,9 @@ broker only executes fixed argv templates, never a shell string.
 ### 4.2 Processes (systemd units)
 1. `tuxbutler-brokerd.service`: root, hardened (`ProtectHome=yes`, `PrivateTmp=yes`,
    `NoNewPrivileges` where possible). Owns `broker.sock` and `approve.sock`.
-2. `tuxbutler-agentd.service`: user `tuxbutler`. Owns `chat.sock`, spawns Claude Code
-   per conversation turn, exposes broker actions as MCP tools.
+2. `tuxbutler-agentd.service`: user `tuxbutler`. Serves `chat.sock` (socket activation via
+   `tuxbutler-agentd.socket`, `root:tuxbutler-users 0660`), spawns Claude Code per
+   conversation turn (one turn at a time), exposes broker actions as MCP tools.
 3. `tuxbutler-maintenance.timer`: daily check (§8).
 4. `tuxbutler-notify` (owner session, systemd user unit or autostart): shows desktop
    notifications and approval prompts.
@@ -239,10 +240,17 @@ if the broker is down, executes the equivalent itself:
 4. Chat transcripts stay in the agent home; owner can view and delete them via CLI.
 
 ## 11. Agent runtime
-1. v1: Claude Code, logged in with the owner's Claude subscription (device login during
-   install). Runs headless per turn with session resume; model choice configurable.
-2. Tools: MCP server `tuxbutler-mcp` maps broker actions 1:1 to tools. Built-in file-edit
-   tools disabled; shell allowed inside the sandbox (§6).
+1. v1: Claude Code, installed for the agent user under `/var/lib/tuxbutler/.local` (official
+   installer, self-updating) and signed in once with the owner's Claude subscription via
+   `sudo tuxbutler-login` (`claude auth login` as the agent user). Runs headless per turn
+   (`-p`, `stream-json`) with session resume; one session per owner uid, `/new` resets.
+   Model via `TUXBUTLER_MODEL`.
+2. Tools: stdio MCP server `tuxbutler-mcp` maps broker actions 1:1 to tools (`pkg.install` →
+   `pkg_install`, schema from the validators). Built-in tools limited to Bash, Read, Glob,
+   Grep, WebSearch, WebFetch (`--tools`, `--strict-mcp-config`); no file-edit tools; shell
+   only inside the sandbox (§6).
+2a. Approvals during chat: `tuxbutler chat` polls `approve.sock` itself while a turn runs and
+   asks the owner on the terminal. The agent never sees or answers that question.
 3. System prompt: role, the whitelist, "never ask the user for passwords", "explain in
    plain language", "propose, then act".
 4. Provider abstraction from day one (`agent.backend` in config) so API keys, other
@@ -314,7 +322,8 @@ Everyday (manual, on the test machine):
 1. **M1 Isolation + broker** without AI: users, sockets, whitelist, audit, tests 1–4.
    Code and unit tests done 2026-12-08; root security tests (`tests/security`) need a run on
    a disposable Ubuntu 24.04 VM (`dev/vm-setup.sh`). Snapshot hook is a stub until M3.
-2. **M2 Agent**: agentd, MCP tools, CLI chat, approvals, notifications.
+2. **M2 Agent**: agentd, MCP tools, CLI chat with approvals done 2026-12-12 (unit tests, live
+   smoke test of backend + MCP); desktop notifications open.
 3. **M3 Safety net + installer**: snapshots, rescue, install/uninstall, test 5.
 4. **M4 First real machine**: dual-boot test install, tests 6–8.
 5. **M5 Extras**: maintenance timer, Matrix bridge, first public release.
