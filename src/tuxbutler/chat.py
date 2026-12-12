@@ -7,6 +7,7 @@ directly. The agent never sees or answers that question.
 from __future__ import annotations
 
 import json
+import re
 import socket
 import sys
 import threading
@@ -35,10 +36,29 @@ def _short(value, n=80) -> str:
     return s if len(s) <= n else s[:n - 1] + "…"
 
 
+_FENCE = re.compile(r"^\s*```.*$\n?", re.M)
+_HEADING = re.compile(r"^\s{0,3}#{1,6}\s+", re.M)
+_STRONG = re.compile(r"(\*\*|__)(?=\S)(.+?)(?<=\S)\1")
+_EM = re.compile(r"(?<![\w*])\*(?=\S)([^*\n]+?)(?<=\S)\*(?![\w*])")
+_CODE = re.compile(r"`([^`\n]+)`")
+
+
+def plain(text: str) -> str:
+    """Markdown the model writes anyway, made readable for a raw terminal.
+
+    The prompt forbids Markdown, but the model slips (laptop round 2), so the
+    chat cleans up what it prints instead of trusting the prompt."""
+    text = _FENCE.sub("", text)
+    text = _HEADING.sub("", text)
+    text = _STRONG.sub(lambda m: f"{BOLD}{m.group(2)}{RESET}", text)
+    text = _EM.sub(r"\1", text)
+    return _CODE.sub(r"\1", text)
+
+
 def show(ev: dict) -> None:
     kind = ev.get("event")
     if kind == "text":
-        print(f"\n{ev['text']}", flush=True)
+        print(f"\n{plain(ev['text'])}", flush=True)
     elif kind == "tool":
         name, inp = str(ev.get("tool")), ev.get("input") or {}
         if name.startswith("mcp__tuxbutler__"):

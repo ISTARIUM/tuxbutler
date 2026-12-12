@@ -16,7 +16,7 @@ from tuxbutler.agentd import Agent, ClaudeCode, listen_socket, serve
 from tuxbutler.audit import AuditLog
 from tuxbutler.broker import Broker
 from tuxbutler.brokerd import start_servers
-from tuxbutler.chat import show
+from tuxbutler.chat import plain, show
 from tuxbutler.client import Client
 from tuxbutler.mcp import Server
 
@@ -312,3 +312,12 @@ def test_backend_disables_auto_memory_and_markdown():
     assert ClaudeCode("/x/claude", "/w").env()["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] == "1"
     assert "no Markdown" in SYSTEM_PROMPT and "Offer a pending change once" in SYSTEM_PROMPT
     assert "tuxbutler log" in SYSTEM_PROMPT and "tuxbutler-brokerd" in SYSTEM_PROMPT
+
+
+def test_chat_strips_markdown_the_model_slips_in():
+    # Laptop round 2: the prompt forbade Markdown, the model still sent it.
+    text = "## Programme\n- **libwoff1** ist *weg*\n```\nsudo ls /x\n```\nTippen Sie `tuxbutler log`.\n2 * 3 = 6"
+    out = plain(text)
+    assert "**" not in out and "`" not in out and "#" not in out
+    assert "libwoff1" in out and "weg" in out and "sudo ls /x" in out and "tuxbutler log" in out
+    assert "2 * 3 = 6" in out
