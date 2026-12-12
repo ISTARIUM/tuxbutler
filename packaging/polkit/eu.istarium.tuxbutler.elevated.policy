@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<!-- Second approval for tuxbutler's `elevated` tier: the broker asks polkit about the
+     process that clicked "approve". auth_admin, not auth_admin_keep: every command asks
+     for the password again. Installed to /usr/share/polkit-1/actions/. -->
+<policyconfig>
+  <vendor>ISTARIUM</vendor>
+  <vendor_url>https://istarium.eu</vendor_url>
+  <action id="eu.istarium.tuxbutler.elevated">
+    <description>Run a command proposed by the tuxbutler agent as administrator</description>
+    <message>tuxbutler wants to run a command as administrator</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+  </action>
+</policyconfig>

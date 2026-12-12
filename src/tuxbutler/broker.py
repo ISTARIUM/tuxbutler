@@ -5,22 +5,121 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import os
 import secrets
+import subprocess
 import sys
 import time
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Awaitable, Callable
 
-from .actions import ACTIONS, CHANGE, CONFIRM, NEVER, READ, Action, Param
+from .actions import (ACTIONS, CHANGE, CONFIRM, ELEVATED, NEVER, READ, Action, Param,
+                      elevated_argv)
 from .audit import AuditLog
-from .executor import Runner, execute
+from .executor import MAX_OUTPUT, SAFE_ENV, ExecResult, Runner, execute, scrub
 from .peer import Peer, Policy
 from .settings import RETENTION_DAYS, Settings
 from .validate import ValidationError
 
 CONFIRM_TTL = 15 * 60
 MAX_PENDING = 5  # more open approvals only invite blind approving (spec §7)
+NEEDS_APPROVAL = (CONFIRM, ELEVATED)
 Emit = Callable[[dict], Awaitable[None]]
+
+# --- elevated (concept-butler §4) -------------------------------------------
+
+POLKIT_ACTION = "eu.istarium.tuxbutler.elevated"
+PKCHECK = "/usr/bin/pkcheck"
+POLKIT_TIMEOUT = 120  # the owner types the password in this time, or it counts as no
+SNAPSHOT_DIR = "/var/lib/tuxbutler-broker/snapshots"
+SNAPSHOT_KEEP = 10
+SNAPSHOT_TIMEOUT = 600
+_SNAPSHOT_PARTS = ("-etc.tar.gz", "-pkgs.txt")
+CAGE_RUNTIME = 600
+# Not reachable from the cage at all: data mounts, firmware, tuxbutler's own state, the
+# system bus and PID 1's private socket (no unit changes), password hashes. /run/tuxbutler
+# holds approve.sock: root in the cage would pass the approver check there.
+CAGE_INACCESSIBLE = ("/media", "/mnt", "/run/media", "/sys/firmware", "/etc/tuxbutler",
+                     "/var/lib/tuxbutler-broker", "/run/dbus/system_bus_socket",
+                     "/run/systemd/private", "/etc/shadow", "/etc/gshadow", "/run/tuxbutler")
+# Visible but not writable: the ESP, tuxbutler's code, units, policies, accounts, audit.
+CAGE_READONLY = ("/boot/efi", "/usr/lib/tuxbutler", "/etc/apparmor.d", "/etc/systemd/system",
+                 "/var/log/tuxbutler", "/etc/polkit-1", "/etc/sudoers", "/etc/sudoers.d",
+                 "/etc/passwd", "/etc/group", "/etc/audit")
+CAGE_SYSCALLS_DENIED = "@mount @module @clock @reboot @swap @raw-io @cpu-emulation @obsolete"
+# CAP_SYS_PTRACE: without it root in the cage fails the ptrace check against PID 1 and the
+# owner's processes, so /proc/<pid>/root (the real mount namespace with /home) stays shut.
+CAGE_CAPS_DROPPED = ("CAP_SYS_ADMIN CAP_SYS_MODULE CAP_SYS_TIME CAP_SYS_RAWIO CAP_SYS_BOOT "
+                     "CAP_MAC_ADMIN CAP_MAC_OVERRIDE CAP_LINUX_IMMUTABLE CAP_SYS_PTRACE")
+
+
+def cage_argv(rid: str, command: str) -> list[str]:
+    """The one place the elevated cage is defined: a transient systemd unit run as root.
+
+    The kernel enforces every property, whatever the command says. `-` before a path
+    skips it if it does not exist on this machine. Environment expansion is off, so
+    `$x` in the command reaches bash unchanged instead of being replaced by systemd."""
+    props = [
+        f"RuntimeMaxSec={CAGE_RUNTIME}",
+        "ProtectHome=yes",
+        "InaccessiblePaths=" + " ".join(f"-{p}" for p in CAGE_INACCESSIBLE),
+        "ReadOnlyPaths=" + " ".join(f"-{p}" for p in CAGE_READONLY),
+        "DevicePolicy=closed",
+        "ProtectKernelModules=yes",
+        "ProtectKernelTunables=yes",
+        "ProtectKernelLogs=yes",
+        "ProtectClock=yes",
+        "ProtectControlGroups=yes",
+        "PrivateMounts=yes",
+        "NoNewPrivileges=yes",
+        "RestrictSUIDSGID=yes",
+        "LockPersonality=yes",
+        "ProtectProc=invisible",
+        f"SystemCallFilter=~{CAGE_SYSCALLS_DENIED}",
+        f"CapabilityBoundingSet=~{CAGE_CAPS_DROPPED}",
+        *(f"Environment={k}={v}" for k, v in SAFE_ENV.items()),
+        "WorkingDirectory=/",
+    ]
+    argv = ["systemd-run", f"--unit=tuxbutler-elevated-{rid}", "--wait", "--pipe", "--collect",
+            "--quiet", "--service-type=exec", "--expand-environment=no"]
+    for p in props:
+        argv += ["-p", p]
+    return [*argv, "--", *elevated_argv(command)]
+
+
+def proc_start_time(pid: int) -> int | None:
+    """Start time of `pid` in clock ticks (/proc/<pid>/stat field 22). With the pid it names
+    one process for polkit, so a reused pid cannot stand in for the approver."""
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as f:
+            stat = f.read().decode("ascii", "replace")
+        # Field 2 (comm) may contain spaces and ')': count from the last ')'. Field 3 follows.
+        return int(stat.rsplit(")", 1)[1].split()[19])
+    except (OSError, IndexError, ValueError):
+        return None
+
+
+class Authorizer:
+    """Second factor for `elevated`: the owner's password, asked by the polkit agent of the
+    approver's desktop session. Anything but pkcheck's exit 0 counts as no."""
+
+    def check(self, pid: int, uid: int, start: int | None = None) -> tuple[bool, str]:
+        if start is None:
+            start = proc_start_time(pid)
+        if start is None:
+            return False, "approver process gone"
+        argv = [PKCHECK, "--action-id", POLKIT_ACTION, "--process", f"{pid},{start},{uid}",
+                "--allow-user-interaction"]
+        try:
+            r = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, env=SAFE_ENV, cwd="/",
+                               timeout=POLKIT_TIMEOUT, check=False)
+        except subprocess.TimeoutExpired:
+            return False, "password prompt timed out"
+        except OSError as e:
+            return False, f"pkcheck not runnable: {type(e).__name__}"
+        return (True, "authorized") if r.returncode == 0 else (False, f"pkcheck exit {r.returncode}")
 
 
 class Snapshotter:
@@ -28,6 +127,54 @@ class Snapshotter:
 
     def pre(self, description: str) -> str | None:
         return None
+
+
+class SnapshotError(Exception):
+    pass
+
+
+class ElevatedSnapshotter:
+    """Before every elevated command: /etc as tarball plus the dpkg selections, root-only,
+    newest `keep` pairs kept. A stopgap until real filesystem snapshots (M3)."""
+
+    def __init__(self, directory: str = SNAPSHOT_DIR, keep: int = SNAPSHOT_KEEP, etc: str = "/etc"):
+        self.dir, self.keep, self.etc = directory, keep, etc
+
+    def take(self, rid: str) -> str:
+        os.makedirs(self.dir, mode=0o700, exist_ok=True)
+        os.chmod(self.dir, 0o700)
+        sid = f"{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}-{rid}"
+        etc_tar, pkgs = (os.path.join(self.dir, sid + part) for part in _SNAPSHOT_PARTS)
+        parent, name = os.path.split(self.etc.rstrip("/"))
+        try:
+            self._run(["tar", "czf", etc_tar, "-C", parent or "/", name], subprocess.DEVNULL)
+            fd = os.open(pkgs, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "wb") as out:
+                self._run(["dpkg", "--get-selections"], out)
+        except (OSError, subprocess.SubprocessError, SnapshotError) as e:
+            for f in (etc_tar, pkgs):
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(f)
+            raise SnapshotError(str(e)) from e
+        self.prune()
+        return sid
+
+    @staticmethod
+    def _run(argv, stdout) -> None:
+        r = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=stdout, stderr=subprocess.DEVNULL,
+                           env=SAFE_ENV, cwd="/", timeout=SNAPSHOT_TIMEOUT, check=False)
+        if r.returncode != 0:
+            raise SnapshotError(f"{argv[0]} exit {r.returncode}")
+
+    def prune(self) -> list[str]:
+        ids = sorted({n[:-len(part)] for n in os.listdir(self.dir) for part in _SNAPSHOT_PARTS
+                      if n.endswith(part)})
+        gone = ids[:-self.keep] if len(ids) > self.keep else []
+        for sid in gone:
+            for part in _SNAPSHOT_PARTS:
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(os.path.join(self.dir, sid + part))
+        return gone
 
 
 @dataclass
@@ -38,6 +185,8 @@ class Pending:
     peer: Peer
     expires: float
     decision: asyncio.Future = field(repr=False)
+    tier: str = CONFIRM
+    authorizing: bool = False  # elevated: the password check is running
 
 
 def _raw(args) -> str:
@@ -58,11 +207,14 @@ class Broker:
     def __init__(self, audit: AuditLog, policy: Policy, runner: Runner | None = None,
                  snapshotter: Snapshotter | None = None, actions: dict[str, Action] | None = None,
                  confirm_ttl: float = CONFIRM_TTL, settings: Settings | None = None,
-                 max_pending: int = MAX_PENDING):
+                 max_pending: int = MAX_PENDING, authorizer: Authorizer | None = None,
+                 elevated_snapshotter: ElevatedSnapshotter | None = None):
         self.audit = audit
         self.policy = policy
         self.runner = runner or Runner()
         self.snapshotter = snapshotter or Snapshotter()
+        self.authorizer = authorizer or Authorizer()
+        self.elevated_snapshotter = elevated_snapshotter or ElevatedSnapshotter()
         self.settings = settings or Settings(None)
         self.actions = {**ACTIONS, **self._internal_actions()} if actions is None else actions
         self.ttl = confirm_ttl
@@ -104,38 +256,42 @@ class Broker:
             return self._reject(rid, peer, name, "protected", clean)
 
         approver = approved_at = None
-        if tier == CONFIRM:
+        auth: dict = {}
+        if tier in NEEDS_APPROVAL:
             if len(self.pending) >= self.max_pending:
                 return self._reject(rid, peer, name, "too many requests waiting for approval", clean)
-            status, approver = await self._await_approval(rid, peer, action, clean, emit)
+            status, approver, auth = await self._await_approval(rid, peer, action, clean, tier, emit)
             if status != "approved":
                 return {"status": status, "request": rid}
             approved_at = self.clock()
         try:
-            return await self._execute(rid, peer, action, args, clean, tier, approver, approved_at)
+            return await self._execute(rid, peer, action, args, clean, tier, approver, approved_at,
+                                       auth)
         except Exception as e:  # never leave a request without answer and final record
             print(f"broker: {action.name} {rid}: {e!r}", file=sys.stderr)
             self._log(rid, peer, action.name, "error", args=clean, tier=tier, approver=approver,
-                      reason=type(e).__name__)
+                      reason=type(e).__name__, **auth)
             return {"status": "error", "request": rid, "error": "internal error"}
 
-    async def _await_approval(self, rid, peer, action, args, emit) -> tuple[str, str | None]:
+    async def _await_approval(self, rid, peer, action, args, tier, emit) -> tuple[str, str | None, dict]:
         loop = asyncio.get_running_loop()
-        p = Pending(rid, action, args, peer, time.time() + self.ttl, loop.create_future())
+        p = Pending(rid, action, args, peer, time.time() + self.ttl, loop.create_future(), tier)
         self.pending[rid] = p
         try:
-            self._log(rid, peer, action.name, "pending", args=args, tier=CONFIRM)
+            self._log(rid, peer, action.name, "pending", args=args, tier=tier)
             if emit:
                 await emit({"type": "event", "event": "pending", "request": rid,
                             "expires_in": int(self.ttl)})
             return await asyncio.wait_for(asyncio.shield(p.decision), self.ttl)
         except TimeoutError:
-            self._log(rid, peer, action.name, "expired", args=args, tier=CONFIRM)
-            return "expired", None
+            self._log(rid, peer, action.name, "expired", args=args, tier=tier)
+            return "expired", None, {}
         finally:
             self.pending.pop(rid, None)
 
-    async def _execute(self, rid, peer, action, raw_args, args, tier, approver, approved_at) -> dict:
+    async def _execute(self, rid, peer, action, raw_args, args, tier, approver, approved_at,
+                       auth=None) -> dict:
+        auth = auth or {}
         lock = self._change_lock if tier != READ else contextlib.nullcontext()
         async with lock:
             if tier != READ:
@@ -143,7 +299,7 @@ class Broker:
                 # an approval is only good for what the owner saw, and only for the TTL.
                 if approved_at is not None and self.clock() - approved_at > self.ttl:
                     self._log(rid, peer, action.name, "expired", args=args, tier=tier,
-                              approver=approver, reason="approval went stale while queued")
+                              approver=approver, reason="approval went stale while queued", **auth)
                     return {"status": "expired", "request": rid}
                 try:
                     now_args, now_tier = await asyncio.to_thread(_check, action, raw_args)
@@ -151,20 +307,40 @@ class Broker:
                     now_args, now_tier = None, str(e)
                 if (now_args, now_tier) != (args, tier):
                     self._log(rid, peer, action.name, "rejected", args=args, tier=tier,
-                              approver=approver, reason="system state changed, request again")
+                              approver=approver, reason="system state changed, request again", **auth)
                     return {"status": "rejected", "request": rid,
                             "error": "system state changed, request again"}
             snap = None
-            if tier in (CHANGE, CONFIRM):
+            if tier == ELEVATED:
+                try:
+                    snap = await asyncio.to_thread(self.elevated_snapshotter.take, rid)
+                except (SnapshotError, OSError) as e:
+                    print(f"broker: snapshot for {rid} failed: {e}", file=sys.stderr)
+                    self._log(rid, peer, action.name, "failed", args=args, tier=tier,
+                              approver=approver, reason="snapshot failed", **auth)
+                    return {"status": "failed", "request": rid, "error": "snapshot failed"}
+            elif tier in (CHANGE, CONFIRM):
                 snap = self.snapshotter.pre(f"tuxbutler: {action.name} {rid}")
+            if tier != READ:
                 self._log(rid, peer, action.name, "running", args=args, tier=tier,
-                          approver=approver, snapshot=snap)
+                          approver=approver, snapshot=snap, **auth)
             t0 = time.monotonic()
-            res = await asyncio.to_thread(execute, action, args, tier, self.runner)
+            if tier == ELEVATED:
+                res = await asyncio.to_thread(self._run_caged, rid, action, args)
+            else:
+                res = await asyncio.to_thread(execute, action, args, tier, self.runner)
         status = "ok" if res.exit == 0 else "failed"
         self._log(rid, peer, action.name, status, args=args, tier=tier, approver=approver,
-                  snapshot=snap, exit=res.exit, duration_ms=int((time.monotonic() - t0) * 1000))
+                  snapshot=snap, exit=res.exit, duration_ms=int((time.monotonic() - t0) * 1000),
+                  **auth)
         return {"status": status, "request": rid, "exit": res.exit, "output": res.output}
+
+    def _run_caged(self, rid: str, action: Action, args: dict) -> ExecResult:
+        r = self.runner.run(tuple(cage_argv(rid, args["command"])), action.timeout)
+        text = scrub(r.output)
+        if len(text) > MAX_OUTPUT:
+            text = "[truncated]\n" + text[-MAX_OUTPUT:]
+        return ExecResult(127 if r.exit is None else r.exit, text)
 
     async def drain(self) -> None:
         """Wait until no change action is running (shutdown: never cut apt off mid-way)."""
@@ -185,10 +361,15 @@ class Broker:
 
     def list_pending(self) -> list[dict]:
         now = time.time()
-        return [{"request": p.rid, "action": p.action.name, "args": p.args,
-                 "requested_by": self.policy.name_of(p.peer),
-                 "expires_in": max(0, int(p.expires - now))}
-                for p in self.pending.values()]
+        out = []
+        for p in self.pending.values():
+            item = {"request": p.rid, "action": p.action.name, "args": p.args, "tier": p.tier,
+                    "requested_by": self.policy.name_of(p.peer),
+                    "expires_in": max(0, int(p.expires - now))}
+            if p.tier == ELEVATED:
+                item["reason"] = p.args.get("reason")
+            out.append(item)
+        return out
 
     def decide(self, peer: Peer, rid, approve: bool) -> dict:
         if not self.policy.may_approve(peer):
@@ -197,11 +378,39 @@ class Broker:
         p = self.pending.get(rid) if isinstance(rid, str) else None
         if p is None or p.decision.done():
             return {"status": "unknown", "request": rid}
+        if approve and p.tier == ELEVATED:
+            # Never without the password: only decide_async runs the polkit check.
+            return {"status": "error", "request": rid, "error": "needs the password check"}
+        return self._settle(p, peer, "approved" if approve else "denied")
+
+    async def decide_async(self, peer: Peer, rid, approve: bool, peer_start: int | None = None) -> dict:
+        """approve.sock entry point. Approving an elevated request also needs the owner's
+        password (polkit, off the event loop); denying stays one click."""
+        p = self.pending.get(rid) if isinstance(rid, str) else None
+        if not approve or p is None or p.tier != ELEVATED or not self.policy.may_approve(peer):
+            return self.decide(peer, rid, approve)
+        if p.decision.done():
+            return {"status": "unknown", "request": rid}
+        if p.authorizing:
+            return {"status": "waiting", "request": rid, "error": "password check already running"}
+        p.authorizing = True
+        try:
+            ok, detail = await asyncio.to_thread(self.authorizer.check, peer.pid, peer.uid, peer_start)
+        finally:
+            p.authorizing = False
+        if self.pending.get(rid) is not p or p.decision.done():
+            return {"status": "unknown", "request": rid}  # expired or denied meanwhile
+        if not ok:
+            res = self._settle(p, peer, "denied", reason="password not confirmed", polkit=detail)
+            return {**res, "error": "password not confirmed"}
+        return self._settle(p, peer, "approved", polkit=detail)
+
+    def _settle(self, p: Pending, peer: Peer, status: str, **extra) -> dict:
         who = self.policy.name_of(peer)
-        status = "approved" if approve else "denied"
-        self._log(rid, peer, p.action.name, status, args=p.args, tier=CONFIRM, approver=who)
-        p.decision.set_result((status, who))
-        return {"status": status, "request": rid}
+        self._log(p.rid, peer, p.action.name, status, args=p.args, tier=p.tier, approver=who, **extra)
+        auth = {"polkit": extra["polkit"]} if "polkit" in extra else {}
+        p.decision.set_result((status, who, auth))
+        return {"status": status, "request": p.rid}
 
     def owner_set_retention(self, peer: Peer, days) -> dict:
         """The owner sets the retention directly on approve.sock; audited like an action."""

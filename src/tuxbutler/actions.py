@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -13,6 +14,8 @@ from . import validate as v
 from .validate import ValidationError
 
 READ, CHANGE, CONFIRM, NEVER = "read", "change", "confirm", "never"
+# Free root command outside the whitelist: owner click plus password, run in a cage (concept-butler §4).
+ELEVATED = "elevated"
 
 # Lowest UID of a human account (Ubuntu default, /etc/login.defs UID_MIN).
 OWNER_UID_MIN = 1000
@@ -361,6 +364,71 @@ def system_mounts_only(text: str) -> str:
 PRIORITY = v.OneOf("priority", ("emerg", "alert", "crit", "err", "warning", "notice", "info", "debug"))
 
 
+# --- elevated ---------------------------------------------------------------
+
+class Text(v.Pattern):
+    """Free text shown verbatim to the owner: printable only (no escape codes that could
+    redraw the approval prompt), newline and tab only where `multiline` allows them."""
+
+    def __init__(self, what: str, max_len: int, multiline: bool):
+        super().__init__(what, r".*", max_len)
+        self.extra = "\n\t" if multiline else ""
+
+    def __call__(self, value):
+        if not isinstance(value, str):
+            raise ValidationError(f"{self.what}: expected a string")
+        if not 1 <= len(value) <= self.max_len:
+            raise ValidationError(f"{self.what} must be 1..{self.max_len} characters")
+        if not all(c.isprintable() or c in self.extra for c in value):
+            raise ValidationError(f"{self.what}: control characters are not allowed")
+        return value
+
+
+ELEVATED_COMMAND = Text("shell command, run as root by bash", 2000, multiline=True)
+ELEVATED_REASON = Text("why this command is needed, in plain words", 500, multiline=False)
+
+# Guard rail against obvious mistakes, NOT the security boundary: bash can spell any of
+# these in ways no pattern catches (quotes, variables, base64). What actually fences an
+# elevated command is the owner's password and the cage (broker.cage_argv). This list only
+# turns away the plain cases before the owner is even asked.
+_NEVER_WORDS = (
+    # partitions, filesystems, volumes
+    "fdisk", "sfdisk", "gdisk", "sgdisk", "parted", "wipefs", r"mkfs[\w.]*", "mkswap", "dd",
+    "cryptsetup", r"lvm\w*",
+    r"(?:lv|vg|pv)(?:create|remove|extend|reduce|resize|change|convert|rename|s|scan|display|"
+    r"move|ck|import|export|merge|split|cfgbackup|cfgrestore|mknodes)",
+    # boot, firmware, TPM, Secure Boot
+    "efibootmgr", "mokutil", "fwupdmgr", r"tpm2_\w*", "grub-install", "update-grub", "bootctl",
+    # users and passwords, privilege tools
+    "useradd", "usermod", "userdel", "passwd", "chpasswd", "adduser", "deluser", "gpasswd",
+    "visudo", "sudo", "su", "pkexec",
+    # tuxbutler's own fences
+    "aa-disable", "aa-complain", "apparmor_parser", "systemctl", "mount", "umount",
+    "insmod", "rmmod", "modprobe",
+)
+_NEVER = re.compile(r"(?<![\w-])(?:" + "|".join(_NEVER_WORDS) + r")(?![\w-])|tuxbutler",
+                    re.IGNORECASE)
+
+
+def elevated_refused(command: str) -> bool:
+    return _NEVER.search(command) is not None
+
+
+def _refine_elevated(a):
+    if elevated_refused(a["command"]):
+        raise ValidationError("protected")
+
+
+def elevated_argv(command: str) -> tuple[str, ...]:
+    """What runs inside the cage. The broker wraps it (broker.cage_argv), never runs it bare.
+    `--` ends bash's options, so a command starting with a dash stays a command."""
+    return ("/bin/bash", "-c", "--", command)
+
+
+def _elevated(a):
+    return [Step(elevated_argv(a["command"]))]
+
+
 def _a(name, tier, build, params=None, **kw) -> Action:
     return Action(name, tier, build, params or {}, **kw)
 
@@ -427,4 +495,8 @@ ACTIONS: dict[str, Action] = {a.name: a for a in [
        {"hostname": Param(v.HOSTNAME)}),
     # power
     _a("power.reboot", CONFIRM, lambda a: [Step(("systemctl", "reboot"))]),
+    # elevated: the cage limits the run to 600 s; the margin covers unit start and teardown
+    _a("sys.elevated", ELEVATED, _elevated,
+       {"command": Param(ELEVATED_COMMAND), "reason": Param(ELEVATED_REASON)},
+       refine=_refine_elevated, timeout=660),
 ]}

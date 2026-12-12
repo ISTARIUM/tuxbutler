@@ -23,7 +23,7 @@ tuxbutler M1 Testlauf auf diesem System. Das passiert:
   1. Installiert auditd, apparmor-utils, python3-pytest (falls fehlend)
   2. Legt den Systembenutzer 'tuxbutler' und die Gruppe 'tuxbutler-users' an
   3. Setzt dein Home $HOME_DIR auf 0700 (nur du hast Zugriff)
-  4. Installiert den Broker-Dienst, ein AppArmor-Profil und auditd-Regeln
+  4. Installiert den Broker-Dienst, ein AppArmor-Profil, auditd-Regeln und eine polkit-Aktion (Passwort für "elevated")
   5. Installiert Claude Code für den Agenten und den Chat-Dienst
   6. Führt die Sicherheitstests 1-4 aus, Log: $LOG
 Partitionen, Bootloader, TPM und Secure Boot bleiben unberührt.

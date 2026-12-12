@@ -60,6 +60,8 @@ install -m 0644 packaging/apparmor/tuxbutler-agent /etc/apparmor.d/tuxbutler-age
 apparmor_parser -r /etc/apparmor.d/tuxbutler-agent
 install -m 0640 packaging/audit/tuxbutler.rules /etc/audit/rules.d/tuxbutler.rules
 augenrules --load
+# Password step of the elevated tier; polkitd picks new action files up by itself.
+install -m 0644 packaging/polkit/eu.istarium.tuxbutler.elevated.policy /usr/share/polkit-1/actions/
 
 systemctl daemon-reload
 systemctl enable tuxbutler-brokerd.service tuxbutler-agentd.socket tuxbutler-agentd.service

@@ -38,6 +38,8 @@ DESCRIPTIONS = {
     "sys.timezone": "Set the time zone, e.g. Europe/Berlin.",
     "sys.hostname": "Set the computer name.",
     "power.reboot": "Restart the computer.",
+    "sys.elevated": "Run one shell command as administrator (root, bash) for a task no other tool "
+                    "covers. The owner sees the command verbatim together with your reason.",
     "audit.retention": "Change how many days the audit log is kept.",
 }
 
@@ -78,6 +80,8 @@ TIER_NOTE = {
     "read": "",
     "change": " Runs right away and is logged.",
     "confirm": " Waits until the owner approves it on this computer (up to 15 minutes).",
+    "elevated": " Needs two approvals from the owner: a click and their password. Runs in a cage "
+                "without access to homes, disks, firmware. Use only when no other tool fits; say why.",
 }
 
 

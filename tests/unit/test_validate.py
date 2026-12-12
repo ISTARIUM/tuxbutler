@@ -137,7 +137,7 @@ def test_svc_status_shows_no_process_tree():
 def test_every_action_has_a_valid_tier():
     for a in ACTIONS.values():
         if not callable(a.tier):
-            assert a.tier in ("read", "change", "confirm")
+            assert a.tier in ("read", "change", "confirm", "elevated")
 
 
 # --- packages: exact names, side effects, protected packages ------------------------

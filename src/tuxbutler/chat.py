@@ -10,6 +10,7 @@ checked and run here as the owner (after asking, except reads), and answered on 
 from __future__ import annotations
 
 import json
+import os
 import queue
 import re
 import socket
@@ -36,6 +37,8 @@ EXIT_WORDS = {"/exit", "/quit", "exit", "quit"}
 YES = ("y", "yes", "j", "ja")
 # One question on the terminal at a time: broker approvals and butler approvals.
 ASK = threading.Lock()
+# Elevated approval: the broker's polkit check may take 120 s (the owner types a password).
+PASSWORD_WAIT = 150
 
 
 def _connect(path: str) -> Client:
@@ -110,12 +113,40 @@ class Approvals:
             if p["request"] in self.seen:
                 continue
             self.seen.add(p["request"])
+            elevated = p.get("tier") == "elevated"
             with ASK:
-                print(f"\n{BOLD}Approval needed:{RESET} {p['action']} {_args(p['args'])}")
+                if elevated:
+                    print(elevated_block(p))
+                else:
+                    print(f"\n{BOLD}Approval needed:{RESET} {p['action']} {_args(p['args'])}")
                 answer = input(rl_prompt(f"{BOLD}Allow this? [y/N] {RESET}")).strip().lower()
             ok = answer in YES
-            res = self.client.request("approve" if ok else "deny", request=p["request"])
+            if ok and elevated:
+                # The broker waits for the password dialog before it answers.
+                self.client.sock.settimeout(PASSWORD_WAIT)
+            try:
+                res = self.client.request("approve" if ok else "deny", request=p["request"])
+                self.client.sock.settimeout(5)
+            except OSError as e:
+                self.client = None
+                print(f"  ! approval not delivered: {e}", flush=True)
+                return
+            if elevated and res.get("error") == "password not confirmed":
+                print(f"{DIM}  → denied: password not confirmed{RESET}", flush=True)
+                if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+                    print("  ! no password prompt available: run this from the desktop session",
+                          flush=True)
+                continue
             print(f"{DIM}  → {res.get('status', res.get('error'))}{RESET}", flush=True)
+
+
+def elevated_block(p: dict) -> str:
+    """The owner sees the command exactly as it will run, and the agent's reason."""
+    command = "\n".join("    " + line for line in str(p["args"].get("command", "")).split("\n"))
+    return (f"\n{BOLD}Administrator command requested{RESET} (runs as root, in a cage without "
+            f"access to homes, disks, firmware):\n{command}\n"
+            f"Reason: {p.get('reason') or p['args'].get('reason')}\n"
+            f"Your password will be asked next.")
 
 
 def butler_answer(butler: Butler, ev: dict) -> dict:

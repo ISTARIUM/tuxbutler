@@ -11,7 +11,7 @@ import signal
 import sys
 
 from .audit import AuditLog
-from .broker import Broker
+from .broker import Broker, proc_start_time
 from .settings import Settings
 from .peer import AGENT_USER, APPROVER_GROUP, Peer, Policy, peer_of
 from .protocol import MAX_LINE, PROTOCOL_VERSION, ProtocolError, decode, encode
@@ -25,7 +25,8 @@ BROKER, APPROVE = "broker", "approve"
 _TAIL = IntRange("n", 1, 500)
 
 
-async def dispatch(broker: Broker, kind: str, peer: Peer, msg: dict, emit) -> dict:
+async def dispatch(broker: Broker, kind: str, peer: Peer, msg: dict, emit,
+                   peer_start: int | None = None) -> dict:
     t = msg["type"]
     if t == "hello":
         if msg.get("version") != PROTOCOL_VERSION:
@@ -37,7 +38,8 @@ async def dispatch(broker: Broker, kind: str, peer: Peer, msg: dict, emit) -> di
         if t == "pending":
             return {"type": "result", "status": "ok", "pending": broker.list_pending()}
         if t in ("approve", "deny"):
-            return {"type": "result", **broker.decide(peer, msg.get("request"), t == "approve")}
+            return {"type": "result", **await broker.decide_async(
+                peer, msg.get("request"), t == "approve", peer_start)}
         if t == "audit_tail":
             try:
                 n = _TAIL(msg.get("n", 20))
@@ -64,6 +66,8 @@ def make_handler(broker: Broker, kind: str):
                 await writer.drain()
 
         peer = peer_of(writer.get_extra_info("socket"))
+        # Taken at connect time: polkit later checks exactly this process, not a reused pid.
+        peer_start = proc_start_time(peer.pid) if kind == APPROVE else None
         try:
             if not allowed(peer):
                 broker._log(None, peer, f"connect:{kind}", "rejected", reason="peer not allowed")
@@ -87,7 +91,7 @@ def make_handler(broker: Broker, kind: str):
                     async def emit(ev):
                         await send({"id": msg["id"], **ev})
                     try:
-                        reply = await dispatch(broker, kind, peer, msg, emit)
+                        reply = await dispatch(broker, kind, peer, msg, emit, peer_start)
                     except Exception as e:  # the client must never wait forever
                         print(f"brokerd: {msg.get('type')}: {e!r}", file=sys.stderr)
                         reply = {"type": "error", "error": "internal error"}

@@ -19,6 +19,7 @@ if [ -f /etc/apparmor.d/tuxbutler-agent ]; then
     apparmor_parser -R /etc/apparmor.d/tuxbutler-agent 2>/dev/null
     rm -f /etc/apparmor.d/tuxbutler-agent
 fi
+rm -f /usr/share/polkit-1/actions/eu.istarium.tuxbutler.elevated.policy
 if [ -f /etc/audit/rules.d/tuxbutler.rules ]; then
     rm -f /etc/audit/rules.d/tuxbutler.rules
     command -v augenrules >/dev/null && augenrules --load
