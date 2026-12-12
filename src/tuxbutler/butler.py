@@ -27,6 +27,7 @@ import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
+from . import configkeys
 from .executor import SAFE_PATH, StepResult, scrub
 
 READ, APPROVE, APPROVE_DIFF = "read", "approve", "approve_diff"
@@ -83,11 +84,13 @@ BACKGROUNDS = "/usr/share/backgrounds/"
 PRIVATE_KEY = re.compile(r"recent|history|search|passw")
 
 # --- U3 allowlist: exact paths below ~/.config ---------------------------------------------
-# Only files none of whose directives start a program. Terminals (shell, hints), editors
-# (tasks, formatters, syntax hooks) and players (scripts) are out for good.
+# Files none of whose directives start a program, plus terminals, VS Code, nano and mpv
+# whose directives can (shell, key bindings, hints, scripts, includes): for those a change
+# may only touch keys on the per-app allowlist in configkeys.FORMATS.
 CONFIG_FILES = frozenset({
     "micro/settings.json", "htop/htoprc", "fontconfig/fonts.conf",
     "gtk-3.0/settings.ini", "gtk-4.0/settings.ini",
+    *configkeys.FORMATS,
 })
 # gtk-modules loads shared objects into every GTK app of the owner.
 _GTK_MODULES = re.compile(r"^[ \t]*gtk[ \t_-]*modules", re.I | re.M)
@@ -625,12 +628,21 @@ class Butler:
                 except Failed:
                     pass
             raise
-        return f"done: {a['binding']} opens {a['app']}", {"list": old, "path": path}
+        old_rec = {"list": old, "path": path}
+        try:  # what the shortcut reads after the change, so undo can tell later edits
+            old_rec["set"] = {k: self._gs_get(rel, k) for k in ("name", "command", "binding")}
+        except Failed:
+            pass  # no read-back: undo without the check, as before
+        return f"done: {a['binding']} opens {a['app']}", old_rec
 
     def _u_shortcut_add(self, args, old):
         path = old["path"]
         if not _OURS.fullmatch(path):
             raise Failed("not a tuxbutler shortcut")
+        if "set" in old:
+            rel = f"{CUSTOM}:{path}"
+            if any(self._gs_get(rel, k) != v for k, v in old["set"].items()):
+                raise Failed(f"the shortcut {args.get('name')} was changed after tuxbutler added it; left alone")
         now = _parse_strv(self._gs_get(MEDIA_KEYS, "custom-keybindings"))
         self._cmd("gsettings", "set", MEDIA_KEYS, "custom-keybindings", _strv([p for p in now if p != path]))
         for k in ("name", "command", "binding"):
@@ -954,7 +966,7 @@ class Butler:
         if mine is not None:
             raise Failed("an autostart entry appeared meanwhile; nothing done")
         self._write_file(self._AUTOSTART, did, plan["content"], create_only=True)
-        return f"done: {did} no longer starts at login", {"mode": "hide"}
+        return f"done: {did} no longer starts at login", {"mode": "hide", "sha": _sha(plan["content"])}
 
     def _u_autostart_remove(self, args, old):
         did = args["app"]
@@ -969,6 +981,8 @@ class Butler:
             if mine is not None:
                 if mine.get(MARKER) != "true":
                     raise Failed("the autostart entry is no longer tuxbutler's; left alone")
+                if old.get("sha") and _sha(mine["text"]) != old["sha"]:
+                    raise Failed("the switch-off entry was changed after tuxbutler wrote it; left alone")
                 self._unlink_file(self._AUTOSTART, did)
 
     # --- U2: GNOME extensions -----------------------------------------------------------
@@ -1059,6 +1073,10 @@ class Butler:
         old = None if found is None else found[0]
         if old == content:
             raise Rejected("the file has this content already")
+        try:  # terminals, VS Code, nano, mpv: only allowlisted keys may change
+            configkeys.check(rel, old, content)
+        except configkeys.Refused as e:
+            raise Rejected(str(e)) from None
         diff = "".join(difflib.unified_diff(
             (old or "").splitlines(keepends=True), content.splitlines(keepends=True),
             fromfile=f"~/.config/{rel}" if old is not None else "/dev/null",

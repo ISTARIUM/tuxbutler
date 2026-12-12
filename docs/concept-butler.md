@@ -156,12 +156,18 @@ a normal account: butler U1/U2 work, system actions are simply not granted.
 2. **Read tier without click:** gsettings of allowlisted schemas, app list, autostart and
    extension lists. Config file reads (U3) need a click. Custom shortcuts only launch an
    installed app (`gtk-launch <id>`), autostart only copies installed `.desktop` files: no free
-   command reaches the account. U3 config files only where no directive can start a program
-   (micro, htop, fontconfig, gtk `settings.ini` without `gtk-modules`); terminals, VS Code, nano,
-   mpv are out (review 2026-12-12).
+   command reaches the account. U3 config files: micro, htop, fontconfig, gtk `settings.ini`
+   (without `gtk-modules`) as whole files. kitty, alacritty, foot, ghostty, VS Code
+   (`Code/User/settings.json`), nano and mpv only through a per-app key allowlist
+   (`configkeys.py`): each file is parsed in its own format (alacritty via `tomllib`, VS Code
+   JSON with comments, else refused), every key that differs between old and new content must
+   be on the list (fonts, sizes, colours, opacity, cursor, scrollback, wrapping, autosave).
+   Unknown keys, include/import directives anywhere in the new content, and whatever could
+   start a program (shell, key bindings, hints, scripts, url launchers, `terminal.integrated.*`,
+   `*.path`, tasks) are refused. The owner's own unchanged lines are left as they are.
 3. **Owner log + undo:** `~/.local/state/tuxbutler/butler.jsonl` with old and new values; undo
-   refuses if the owner changed the thing since (settings, extensions, default app, autostart,
-   config files; still open: system-autostart override, `shortcut_add`).
+   refuses if the owner changed the thing since (settings, extensions, default app, autostart
+   incl. the system-autostart override, `shortcut_add`, config files).
 4. **elevated:** approve.sock approval plus `pkcheck` against the approving process (polkit
    `auth_admin`, no keep); `/etc` tarball + dpkg selections before; transient unit with
    `ProtectHome`, closed devices, no modules/clock/mount, no `CAP_SYS_PTRACE` (else

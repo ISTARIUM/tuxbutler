@@ -49,6 +49,10 @@ class Prompt:
 class UI:
     """Callbacks from the session. May be called from worker threads."""
 
+    # False for a front end whose ask() blocks on the terminal: then the session asks only
+    # from the turn's own thread, where Ctrl-C arrives (no second question in parallel).
+    parallel_ask = True
+
     def text(self, text: str) -> None: ...
     def tool(self, line: str) -> None: ...
     def error(self, text: str) -> None: ...
@@ -130,7 +134,13 @@ class Approvals:
                     continue
                 self.seen.add(p["request"])
                 prompt = broker_prompt(p)
-                answer = self.ui.ask(prompt)
+                try:
+                    answer = self.ui.ask(prompt)
+                except KeyboardInterrupt:
+                    # Ctrl-C at the question: a clear no, so the request does not hang on.
+                    if not self.decide(self.client, prompt, False):
+                        self.client = None
+                    raise
                 if isinstance(answer, Future):
                     with self._open_lock:
                         self.open[prompt.request] = (prompt, answer)
@@ -373,8 +383,10 @@ class Session:
             return butler.run(req)
         prompt = Prompt("butler", req.summary, diff=req.diff or "", request=str(ev.get("call", "")))
         # While this card waits, broker requests from a parallel tool call still need theirs.
+        # A blocking (terminal) front end asks them after this one, from the turn's thread.
         waiting = threading.Event()
-        threading.Thread(target=self._poll_approvals, args=(waiting,), daemon=True).start()
+        if self.ui.parallel_ask:
+            threading.Thread(target=self._poll_approvals, args=(waiting,), daemon=True).start()
         try:
             answer = resolve(self.ui.ask(prompt), self.stop_event)
         finally:
@@ -393,8 +405,8 @@ class Session:
         return res
 
     def _poll_approvals(self, done: threading.Event) -> None:
-        """Broker approvals every tick until `done`. On the terminal a new question waits
-        for the open one (one input at a time), in the app it shows as its own card."""
+        """Broker approvals every tick until `done`; in the app each shows as its own card.
+        Not used for a blocking front end (UI.parallel_ask False)."""
         while not done.wait(self.tick) and not self.stop_event.is_set():
             try:
                 self.approvals.check()

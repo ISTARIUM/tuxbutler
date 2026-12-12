@@ -505,7 +505,124 @@ def test_terminal_strips_controls_from_agent_text_and_diffs(monkeypatch, capsys)
     out = capsys.readouterr().out
     assert "\x1b[1A" not in out and "\x1b[2K" not in out and "\x1b]" not in out
     assert "\x1b[2J" not in out and "\x9b" not in out and "\x07" not in out
-    assert "hi[1A[2Kthere" in out and "+a[1A\n-b" in out
+    # Agent text is stripped; approvals show every hidden character as a mark instead.
+    assert "hi[1A[2Kthere" in out and "+a<U+001B>[1A\n-b<U+009B>" in out
+    assert "Change<U+001B>[2J it" in out
+
+
+# --- hidden characters in approvals ---------------------------------------------------------
+def test_reveal_marks_tabs_and_invisible_characters():
+    from tuxbutler.display import reveal
+    assert reveal("plain text\nnext line, Grüße ✓") == "plain text\nnext line, Grüße ✓"
+    assert reveal("a\tb\rc\vd\fe") == "a⇥b␍c␋d␌e"
+    assert reveal("rm​ -rf") == "rm<U+200B> -rf"           # zero-width space
+    assert reveal("ok‮gnp.exe") == "ok<U+202E>gnp.exe"     # bidi override
+    assert reveal("x⁦y⁩") == "x<U+2066>y<U+2069>"     # bidi isolates
+    assert reveal("a b　c d") == "a<U+00A0>b<U+3000>c<U+2028>d"
+    assert reveal("\x1b[2J\x00\x85") == "<U+001B>[2J<U+0000><U+0085>"
+    assert reveal("aㅤb﻿") == "a<U+3164>b<U+FEFF>"
+
+
+def test_terminal_approvals_show_tabs_in_elevated_command(monkeypatch, capsys):
+    from tuxbutler import chat
+    monkeypatch.setattr("builtins.input", lambda p="": "n")
+    chat.TERMINAL.ask(Prompt("elevated", "x", command="echo ok\t\t\t\t\t\t\t\t\t\t; rm -rf /x",
+                             reason="tidy​ up"))
+    chat.TERMINAL.ask(Prompt("broker", "pkg.purge", args="name=gimp\tx"))
+    out = capsys.readouterr().out
+    assert "    echo ok⇥⇥⇥⇥⇥⇥⇥⇥⇥⇥; rm -rf /x" in out and "Reason: tidy<U+200B> up" in out
+    assert "name=gimp⇥x" in out and "\t" not in out and "​" not in out
+
+
+# --- links from the agent ---------------------------------------------------------------------
+def test_check_link_allows_http_and_shows_scheme_and_host():
+    from tuxbutler.display import check_link
+    link = check_link("https://Example.org:8443/path?q=1#top")
+    assert link.ok and link.shown == "https://example.org:8443"
+    assert link.url == "https://example.org:8443/path?q=1#top"
+    assert check_link("http://[::1]/x").shown == "http://[::1]"
+
+
+def test_check_link_shows_idn_hosts_as_punycode():
+    from tuxbutler.display import check_link
+    link = check_link("https://bücher.example/kaufen")
+    assert link.ok and link.shown == "https://xn--bcher-kva.example"
+    assert link.url == "https://xn--bcher-kva.example/kaufen"
+    look_alike = check_link("https://аpple.com/")  # Cyrillic а
+    assert look_alike.ok and look_alike.shown.startswith("https://xn--")
+
+
+@pytest.mark.parametrize("url", [
+    "javascript:alert(1)", "file:///etc/passwd", "ftp://example.org/x", "data:text/html,x",
+    "mailto:a@b.c", "https://bank.example@evil.example/", "https://", "https://exa mple.org",
+    "https://example.org​/x", "https://example.org:99999/", "smb://host/share", "//example.org/x"])
+def test_check_link_refuses_everything_else(url):
+    from tuxbutler.display import check_link
+    link = check_link(url)
+    assert not link.ok and link.reason and link.url == ""
+
+
+# --- Ctrl-C at a terminal approval ---------------------------------------------------------------
+class Interrupting(Recorder):
+    """A blocking front end like the terminal: the owner presses Ctrl-C at broker questions."""
+    parallel_ask = False
+
+    def __init__(self, answers=()):
+        super().__init__(answers)
+        self.threads = []
+
+    def ask(self, prompt):
+        self.threads.append(threading.current_thread())
+        if prompt.kind == "broker":
+            self.prompts.append(prompt)
+            raise KeyboardInterrupt
+        return super().ask(prompt)
+
+
+def test_ctrl_c_at_a_broker_question_denies_it_and_cancels_the_turn(socks):
+    agent = FakeAgent([("wait_eof",)])
+    broker = FakeBroker([PENDING])
+    chat, approve = socks(agent=agent, broker=broker)
+    ui = Interrupting()
+    s = Session(ui, chat, approve, butler=FakeButler(), tick=0.05)
+    assert s.turn("purge gimp") == "cancelled"
+    assert broker.decisions == [("deny", "r1")]
+    assert ("decided", "broker", "denied", "") in ui.log
+    assert ui.kinds("done") == [("done", "cancelled", "")]
+    s.approvals.check()  # the request is not asked twice
+    assert len(ui.prompts) == 1
+
+
+def test_blocking_front_end_gets_broker_questions_after_the_butler_one_on_its_own_thread(socks):
+    agent = FakeAgent([("butler", {"action": "user.setting_set", "args": {}}), ("wait_eof",)])
+    broker = FakeBroker([PENDING])
+    chat, approve = socks(agent=agent, broker=broker)
+    ui, b = Interrupting([True]), FakeButler()
+    s = Session(ui, chat, approve, butler=b, tick=0.05)
+    assert s.turn("set it") == "cancelled"
+    assert [p.kind for p in ui.prompts] == ["butler", "broker"]
+    assert set(ui.threads) == {threading.current_thread()}  # never a second asking thread
+    assert b.ran == ["user.setting_set"] and broker.decisions == [("deny", "r1")]
+
+
+def test_terminal_ctrl_c_gives_one_prompt_and_denies(socks, monkeypatch, capsys):
+    from tuxbutler import chat as chat_mod
+    agent = FakeAgent([("wait_eof",)])
+    broker = FakeBroker([PENDING])
+    chat, approve = socks(agent=agent, broker=broker)
+    asked = []
+
+    def interrupted(p=""):
+        asked.append(threading.current_thread())
+        raise KeyboardInterrupt
+    monkeypatch.setattr("builtins.input", interrupted)
+    s = Session(chat_mod.TERMINAL, chat, approve, butler=FakeButler(), tick=0.05)
+    assert s.turn("purge gimp") == "cancelled"
+    assert asked == [threading.current_thread()] and broker.decisions == [("deny", "r1")]
+    out = capsys.readouterr().out
+    assert out.count("Approval needed") == 1 and "→ denied" in out and out.count("(cancelled)") == 1
+    alive = [t for t in threading.enumerate() if "_poll_approvals" in repr(getattr(t, "_target", ""))]
+    assert alive == []
 
 
 def test_tool_line_shapes():

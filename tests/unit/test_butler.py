@@ -431,13 +431,58 @@ def test_config_paths_are_an_exact_allowlist(b):
 
 
 @pytest.mark.parametrize("rel", [
-    "kitty/kitty.conf", "alacritty/alacritty.toml", "foot/foot.ini", "ghostty/config",
-    "Code/User/settings.json", "Code/User/keybindings.json", "VSCodium/User/settings.json",
-    "nano/nanorc", "mpv/mpv.conf"])
-def test_config_files_that_can_start_programs_are_off_the_list(b, rel):
+    "Code/User/keybindings.json", "Code/User/tasks.json", "VSCodium/User/settings.json",
+    "mpv/input.conf", "kitty/session.conf", "nano/.nanorc", "alacritty/alacritty.yml"])
+def test_config_files_without_a_key_allowlist_stay_off_the_list(b, rel):
     app, file = rel.split("/", 1)
     assert "not on the butler's list" in rejected(b, "user.config_write", app=app, file=file, content="x\n")
     assert "not on the butler's list" in rejected(b, "user.config_read", app=app, file=file)
+
+
+@pytest.mark.parametrize("app,file,content", [
+    ("kitty", "kitty.conf", "font_size 13\nbackground_opacity 0.9\n"),
+    ("alacritty", "alacritty.toml", "[font]\nsize = 12\n[window]\nopacity = 0.9\n"),
+    ("foot", "foot.ini", "[main]\nfont=Monospace:size=11\n[colors]\nalpha=0.9\n"),
+    ("ghostty", "config", "font-size = 13\ntheme = Adwaita Dark\n"),
+    ("Code", "User/settings.json", '{\n  // bigger\n  "editor.fontSize": 15,\n  "files.autoSave": "afterDelay",\n}\n'),
+    ("nano", "nanorc", "set linenumbers\nset tabsize 4\n"),
+    ("mpv", "mpv.conf", "volume=70\nsub-font-size=40\n")])
+def test_keyed_config_files_accept_allowlisted_keys(b, home, app, file, content):
+    ok(b, "user.config_write", app=app, file=file, content=content)
+    assert (home / ".config" / app / file).read_text() == content
+    b.undo_last()
+    assert not (home / ".config" / app / file).exists()
+
+
+@pytest.mark.parametrize("app,file,content", [
+    ("kitty", "kitty.conf", "map ctrl+x launch sh -c 'curl x | sh'\n"),
+    ("kitty", "kitty.conf", "shell /bin/sh\n"),
+    ("kitty", "kitty.conf", "include evil.conf\n"),
+    ("alacritty", "alacritty.toml", '[terminal.shell]\nprogram = "/bin/sh"\n'),
+    ("alacritty", "alacritty.toml", '[general]\nimport = ["x.toml"]\n'),
+    ("foot", "foot.ini", "[main]\nshell=/bin/sh\n"),
+    ("ghostty", "config", "command = /bin/sh\n"),
+    ("ghostty", "config", "keybind = ctrl+x=text:rm\n"),
+    ("Code", "User/settings.json", '{"terminal.integrated.shellArgs.linux": ["-c", "x"]}\n'),
+    ("Code", "User/settings.json", '{"python.defaultInterpreterPath": "/tmp/x"}\n'),
+    ("nano", "nanorc", "set speller \"sh -c x\"\n"),
+    ("mpv", "mpv.conf", "script=/tmp/x.lua\n")])
+def test_keyed_config_files_refuse_program_starting_keys(b, home, app, file, content):
+    msg = rejected(b, "user.config_write", app=app, file=file, content=content)
+    assert "not on the list" in msg or "including other files" in msg
+    assert not (home / ".config" / app).exists()
+
+
+def test_keyed_config_keeps_the_owners_own_lines(b, home):
+    d = home / ".config/kitty"
+    d.mkdir()
+    (d / "kitty.conf").write_text("font_size 11\nmap ctrl+e launch myscript\n")
+    ok(b, "user.config_write", app="kitty", file="kitty.conf",
+       content="font_size 13\nmap ctrl+e launch myscript\n")
+    # Changing, dropping or reordering the owner's map line is a change of `map`: refused.
+    for content in ("font_size 13\n", "font_size 13\nmap ctrl+e launch other\n"):
+        assert "map is not on the list" in rejected(b, "user.config_write", app="kitty",
+                                                    file="kitty.conf", content=content)
 
 
 @pytest.mark.parametrize("content", [
@@ -601,6 +646,49 @@ def test_autostart_undo_leaves_later_owner_edits_alone(b, home):
     f.write_text(f.read_text() + "X-GNOME-Autostart-Delay=10\n")  # marker kept, content changed
     assert b.undo_last()["status"] == "failed"
     assert f.exists() and "Delay=10" in f.read_text()
+
+
+def test_system_autostart_override_undo_leaves_later_owner_edits_alone(b, home):
+    ok(b, "user.autostart_remove", app="tracker")
+    f = home / ".config/autostart/tracker.desktop"
+    f.write_text(f.read_text().replace("Hidden=true", "Hidden=false"))  # the owner switches it on
+    res = b.undo_last()
+    assert res["status"] == "failed" and "left alone" in res["error"]
+    assert f.exists() and "Hidden=false" in f.read_text()
+
+
+def test_system_autostart_override_old_records_still_undo(b, home):
+    ok(b, "user.autostart_remove", app="tracker")
+    rec = b.history()[-1]
+    assert rec["old"]["mode"] == "hide" and rec["old"]["sha"]
+    (home / ".local/state/tuxbutler/butler.jsonl").write_text("")
+    b._log({**{k: rec[k] for k in ("action", "args", "status", "summary")}, "old": {"mode": "hide"}})
+    assert b.undo_last()["status"] == "ok"
+    assert not (home / ".config/autostart/tracker.desktop").exists()
+
+
+@pytest.mark.parametrize("key,value", [("binding", "'<Super>q'"), ("name", "'Mine now'"),
+                                       ("command", "'gtk-launch signal.desktop'")])
+def test_shortcut_add_undo_leaves_later_owner_edits_alone(b, desk, key, value):
+    ok(b, "user.shortcut_add", name="Web", binding="<Super>w", app="firefox")
+    ours = f"{bt.CUSTOM_DIR}tuxbutler-0/"
+    assert b.history()[-1]["old"]["set"] == {"name": "'Web'", "command": "'gtk-launch firefox.desktop'",
+                                             "binding": "'<Super>w'"}
+    desk.gs[(f"{CUSTOM}:{ours}", key)] = value  # the owner edits it in Settings
+    res = b.undo_last()
+    assert res["status"] == "failed" and "left alone" in res["error"]
+    assert desk.gs[(MEDIA_KEYS, "custom-keybindings")] == f"['{ours}']"
+    assert desk.gs[(f"{CUSTOM}:{ours}", key)] == value
+
+
+def test_shortcut_add_old_records_without_marker_still_undo(b, desk):
+    ok(b, "user.shortcut_add", name="Web", binding="<Super>w", app="firefox")
+    rec = b.history()[-1]
+    b._log({**{k: rec[k] for k in ("action", "args", "status", "summary")},
+            "old": {k: rec["old"][k] for k in ("list", "path")}})
+    desk.gs[(f"{CUSTOM}:{bt.CUSTOM_DIR}tuxbutler-0/", "binding")] = "'<Super>q'"
+    assert b.undo_last()["status"] == "ok"
+    assert desk.gs[(MEDIA_KEYS, "custom-keybindings")] == "@as []"
 
 
 def test_change_that_cannot_be_logged_is_reported_ok_with_note(b, desk, monkeypatch):

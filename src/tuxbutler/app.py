@@ -21,7 +21,8 @@ gi.require_version("Adw", "1")
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango  # noqa: E402
 
 from . import __version__  # noqa: E402
-from .display import audit_line, butler_line, link_markup, plain_text, strip_controls  # noqa: E402
+from .display import (audit_line, butler_line, check_link, link_markup, plain_text,  # noqa: E402
+                      reveal, strip_controls)
 from .session import (APPROVE_SOCK, CHAT_SOCK, UI, Prompt, Session, Unavailable,  # noqa: E402
                       set_result, should_notify)
 
@@ -133,20 +134,21 @@ class Card(Gtk.Box):
             heading = "Approval needed"
         self.append(_label(heading, "heading"))
         if elevated:
-            # Verbatim (the broker only accepts printable text), wrapped and never cut short.
+            # Verbatim, wrapped and never cut short.
             n = prompt.command.count("\n") + 1
             self.append(_label("Runs as root, in a cage without access to homes, disks, firmware. "
                                "The command exactly as it will run:", "dim-label"))
             self.append(_label(f"{n} line{'s' if n != 1 else ''}", "dim-label", "caption"))
-            self.append(_mono_view(prompt.command, None))
-            self.append(_label(f"Reason: {prompt.reason}"))
+            # Tabs, zero-width and bidi characters show as marks (reveal): nothing hides.
+            self.append(_mono_view(reveal(prompt.command), None))
+            self.append(_label(f"Reason: {reveal(prompt.reason)}"))
             self.append(_label(ELEVATED_WARNING, "error"))
         else:
-            self.append(_label(strip_controls(prompt.title)))
+            self.append(_label(reveal(prompt.title)))
             if prompt.args:
-                self.append(_label(strip_controls(prompt.args), "dim-label", "tb-mono"))
+                self.append(_label(reveal(prompt.args), "dim-label", "tb-mono"))
             if prompt.diff:
-                self.append(_mono_view(strip_controls(prompt.diff)))
+                self.append(_mono_view(reveal(prompt.diff)))
         self.result = _label("", "dim-label")
         self.result.set_visible(False)
         self.append(self.result)
@@ -305,7 +307,30 @@ class Window(Adw.ApplicationWindow):
         self._append(lab)
 
     def add_agent_text(self, text: str) -> None:
-        self._append(_label(link_markup(plain_text(text)), markup=True))
+        lab = _label(link_markup(plain_text(text)), markup=True)
+        lab.connect("activate-link", self._on_link)
+        self._append(lab)
+
+    def _on_link(self, _label, uri: str) -> bool:
+        """Links from the agent never open by themselves: the owner sees scheme and host
+        (punycode for IDN) and confirms. True = GTK does not open it on its own."""
+        link = check_link(uri)
+        if not link.ok:
+            self.toast(f"Link not opened: {link.reason}")
+            return True
+        dlg = Adw.AlertDialog(heading="Open this link?",
+                              body=f"{link.shown}\n\nThe agent wrote this link. It opens in your browser.")
+        dlg.add_response("cancel", "Cancel")
+        dlg.add_response("open", "Open")
+        dlg.set_default_response("cancel")
+        dlg.set_close_response("cancel")
+
+        def done(_dlg, response):
+            if response == "open":
+                Gtk.UriLauncher.new(link.url).launch(self, None, None, None)
+        dlg.connect("response", done)
+        dlg.present(self)
+        return True
 
     def add_dim(self, text: str) -> None:
         self._append(_label(text, "dim-label", "caption"))

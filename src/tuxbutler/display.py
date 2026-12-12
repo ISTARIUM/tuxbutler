@@ -7,7 +7,10 @@ from __future__ import annotations
 
 import json
 import re
+import unicodedata
 from html import escape
+from typing import NamedTuple
+from urllib.parse import urlsplit, urlunsplit
 
 _FENCE = re.compile(r"^\s*```.*$\n?", re.M)
 _HEADING = re.compile(r"^\s{0,3}#{1,6}\s+", re.M)
@@ -24,6 +27,74 @@ def strip_controls(text: str) -> str:
     """Control characters out of text the agent wrote (answers, tool lines, diffs), so it
     cannot move the cursor, clear lines or redraw an approval prompt. Newline and tab stay."""
     return _CONTROL.sub("", text)
+
+
+_MARKS = {"\t": "⇥", "\r": "␍", "\v": "␋", "\f": "␌"}
+# Letters that draw nothing (Hangul fillers, braille blank) are not whitespace to Unicode.
+_BLANK_LETTERS = {"ᅟ", "ᅠ", "ㅤ", "ﾠ", "⠀"}
+
+
+def _hidden(c: str) -> bool:
+    if c in _MARKS or c in _BLANK_LETTERS:
+        return True
+    cat = unicodedata.category(c)
+    # Cc control, Cf format (zero-width, bidi), Zl/Zp line breaks, Zs spaces other than " ".
+    return (cat in ("Cc", "Cf", "Zl", "Zp") and c != "\n") or (cat == "Zs" and c != " ")
+
+
+def reveal(text: str) -> str:
+    """Text the owner approves, with nothing hidden: tab, CR, VT, FF as visible marks,
+    every other control, format, odd space or blank-drawing character as <U+XXXX>.
+    Newline and the plain space stay. Unlike strip_controls nothing is dropped: what the
+    command really contains must show, and an escape shown as <U+001B> cannot act."""
+    if not any(_hidden(c) for c in text):
+        return text
+    return "".join(_MARKS.get(c) or f"<U+{ord(c):04X}>" if _hidden(c) else c for c in text)
+
+
+class Link(NamedTuple):
+    """What the app may do with a link: `ok`, the URL to open, and what to show the owner."""
+    ok: bool
+    url: str
+    shown: str  # scheme://host[:port], the host in ASCII (punycode)
+    reason: str = ""
+
+
+def check_link(url: str) -> Link:
+    """Decide on a link from agent text before anything opens: http/https only, a host,
+    no user name part (https://bank.example@evil.example), IDN hosts as punycode so a
+    look-alike shows as what it is. The URL to open is rebuilt with that ASCII host."""
+    def no(reason: str) -> Link:
+        return Link(False, "", "", reason)
+    if any(_hidden(c) for c in url) or " " in url:
+        return no("the link contains invisible or space characters")
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError:
+        return no("the link cannot be read")
+    scheme = parts.scheme.lower()
+    if scheme not in ("http", "https"):
+        return no(f"only http and https links open, not {scheme or 'this'}")
+    if "@" in parts.netloc:
+        return no("the link has a user name part before the host")
+    host = parts.hostname or ""  # lower case, IPv6 without brackets
+    if not host:
+        return no("the link has no host")
+    if ":" in host:
+        if not re.fullmatch(r"[0-9a-f:.]+", host):
+            return no("the host name is not valid")
+        host = f"[{host}]"
+    else:
+        try:
+            host = host.encode("idna").decode("ascii").lower()
+        except UnicodeError:
+            return no("the host name is not valid")
+        if not re.fullmatch(r"[a-z0-9_-]+(?:\.[a-z0-9_-]+)*\.?", host):
+            return no("the host name is not valid")
+    netloc = host + (f":{port}" if port is not None else "")
+    shown = f"{scheme}://{netloc}"
+    return Link(True, urlunsplit((scheme, netloc, parts.path, parts.query, parts.fragment)), shown)
 
 
 def plain_text(text: str, strong: tuple[str, str] = ("", "")) -> str:

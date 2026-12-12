@@ -16,7 +16,7 @@ import threading
 
 from . import session
 from .butler import Butler
-from .display import plain_text, strip_controls, tool_line
+from .display import plain_text, reveal, strip_controls, tool_line
 from .session import APPROVE_SOCK, CHAT_SOCK, PASSWORD_WAIT, Prompt, Session, Unavailable  # noqa: F401
 
 DIM, BOLD, RESET = ("\033[2m", "\033[1m", "\033[0m") if sys.stdout.isatty() else ("", "", "")
@@ -53,11 +53,12 @@ def show(ev: dict) -> None:
 
 
 def elevated_block(p: dict) -> str:
-    """The owner sees the command exactly as it will run, and the agent's reason."""
-    command = "\n".join("    " + line for line in str(p["args"].get("command", "")).split("\n"))
+    """The owner sees the command exactly as it will run, and the agent's reason. Tabs and
+    other invisible characters show as marks (display.reveal), so nothing hides in it."""
+    command = "\n".join("    " + line for line in reveal(str(p["args"].get("command", ""))).split("\n"))
     return (f"\n{BOLD}Administrator command requested{RESET} (runs as root, in a cage without "
             f"access to homes, disks, firmware):\n{command}\n"
-            f"Reason: {p.get('reason') or p['args'].get('reason')}\n"
+            f"Reason: {reveal(str(p.get('reason') or p['args'].get('reason')))}\n"
             f"Your password will be asked next.")
 
 
@@ -78,19 +79,26 @@ class Terminal(session.UI):
     def note(self, text):
         print(f"{DIM}  · {strip_controls(text)}{RESET}", flush=True)
 
+    # input() blocks, and only the main thread sees Ctrl-C: the session must not ask from
+    # a second thread, or an orphaned question would read the next "you>" line.
+    parallel_ask = False
+
     def ask(self, prompt: Prompt) -> bool:
+        # Approvals show everything (reveal): tabs, zero-width and bidi characters as marks.
         with ASK:
             if prompt.kind == "elevated":
-                # Verbatim: the broker only accepts printable text for command and reason.
                 print(elevated_block({"args": {"command": prompt.command}, "reason": prompt.reason}))
             elif prompt.kind == "butler":
-                print(f"\n{BOLD}Approval needed (your account):{RESET} {strip_controls(prompt.title)}")
+                print(f"\n{BOLD}Approval needed (your account):{RESET} {reveal(prompt.title)}")
                 if prompt.diff:
-                    print(strip_controls(prompt.diff).rstrip("\n"))
+                    print(reveal(prompt.diff).rstrip("\n"))
             else:
-                print(f"\n{BOLD}Approval needed:{RESET} {strip_controls(prompt.title)} "
-                      f"{strip_controls(prompt.args)}")
-            answer = input(rl_prompt(f"{BOLD}Allow this? [y/N] {RESET}")).strip().lower()
+                print(f"\n{BOLD}Approval needed:{RESET} {reveal(prompt.title)} {reveal(prompt.args)}")
+            try:
+                answer = input(rl_prompt(f"{BOLD}Allow this? [y/N] {RESET}")).strip().lower()
+            except KeyboardInterrupt:
+                print()  # the cursor sits after the question; the session denies it
+                raise
         return answer in YES
 
     def decided(self, prompt, result, warning=""):
