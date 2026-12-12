@@ -6,6 +6,30 @@ the setup never touches partitions, the boot loader, TPM or Secure Boot.
 > **Alpha.** This installs the broker and the isolation (milestone 1). The AI agent itself is not
 > part of the alpha yet. Only install on a machine you can afford to reset.
 
+## Quick start
+
+In a terminal (Ctrl+Alt+T) in your normal account:
+
+```sh
+sudo apt update && sudo apt install -y wget
+```
+
+```sh
+rm -rf ~/tuxbutler && mkdir ~/tuxbutler && wget -qO- https://gitlab.com/mymuc/tuxbutler/-/archive/main/tuxbutler-main.tar.gz | tar xz -C ~/tuxbutler --strip-components=1
+```
+
+```sh
+sudo bash ~/tuxbutler/dev/laptop-test.sh
+```
+
+Log out and in again, then:
+
+```sh
+tuxbutler log
+```
+
+The details for each step follow below.
+
 ## 1. Requirements
 
 1. Ubuntu **24.04 LTS** (other versions are refused). Check with `lsb_release -d`.
