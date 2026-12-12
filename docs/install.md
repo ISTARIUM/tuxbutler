@@ -1,0 +1,106 @@
+# Installing tuxbutler (alpha)
+
+Starting point: an installed, working Ubuntu 24.04 LTS desktop. Dual boot with Windows is fine;
+the setup never touches partitions, the boot loader, TPM or Secure Boot.
+
+> **Alpha.** This installs the broker and the isolation (milestone 1). The AI agent itself is not
+> part of the alpha yet. Only install on a machine you can afford to reset.
+
+## 1. Requirements
+
+1. Ubuntu **24.04 LTS** (other versions are refused). Check with `lsb_release -d`.
+2. Your normal user account with `sudo` rights. Do not log in as root.
+3. Internet access (packages are installed from the Ubuntu archive).
+4. AppArmor enabled, which is the Ubuntu default. Check: `cat /sys/module/apparmor/parameters/enabled`
+   prints `Y`.
+5. System up to date, ideally: `sudo apt update && sudo apt upgrade`, then reboot.
+6. If you have a Windows partition mounted on `/mnt`, unmount it first. The test run writes a
+   probe file there and stops if `/mnt` is a mount point.
+
+## 2. What the setup changes
+
+1. Installs `auditd`, `apparmor-utils` and `python3-pytest` if missing.
+2. Creates the system user `tuxbutler` (no login, no root) and the group `tuxbutler-users`;
+   your account joins that group.
+3. Sets your home directory to mode `0700`, so only you can read it.
+4. Installs the code to `/usr/lib/tuxbutler`, the command `tuxbutler` to `/usr/local/bin`,
+   the broker service `tuxbutler-brokerd`, an AppArmor profile and auditd rules.
+5. Remembers the previous state in `/var/lib/tuxbutler-dev`, so the uninstall can put it back.
+
+## 3. Download
+
+Open a terminal (Ctrl+Alt+T) in your normal account:
+
+```sh
+rm -rf ~/tuxbutler && mkdir ~/tuxbutler \
+  && wget -qO- https://gitlab.com/mymuc/tuxbutler/-/archive/main/tuxbutler-main.tar.gz \
+   | tar xz -C ~/tuxbutler --strip-components=1
+```
+
+With git instead: `git clone https://gitlab.com/mymuc/tuxbutler.git ~/tuxbutler`
+(`sudo apt install git` first if needed).
+
+## 4. Install
+
+Recommended: install **and** run the security tests in one go. The script lists what it will
+change and asks before it starts (`--yes` skips the question):
+
+```sh
+sudo bash ~/tuxbutler/dev/laptop-test.sh
+```
+
+At the end it prints `ALLE SICHERHEITSTESTS GRÜN.` (all security tests green) or the number of
+failures. The full log is in `~/tuxbutler-m1-test.log`; please attach it to any bug report.
+
+Install only, without tests (run from the repo directory):
+
+```sh
+cd ~/tuxbutler && sudo sh dev/vm-setup.sh
+```
+
+## 5. Log out and in again
+
+Your account was added to the group `tuxbutler-users`. That only takes effect after you log
+out and in again (or reboot). Until then `tuxbutler` cannot reach the broker.
+
+## 6. Check that it runs
+
+```sh
+systemctl status tuxbutler-brokerd     # should show "active (running)"
+tuxbutler retention                    # shows how long the audit log is kept (30 days)
+tuxbutler log                          # last broker actions
+```
+
+## 7. Everyday use
+
+1. `tuxbutler pending` lists actions waiting for your approval.
+2. `tuxbutler approve <id>` / `tuxbutler deny <id>` decides one. Approvals only work locally
+   at this machine, never through the agent or a chat.
+3. `tuxbutler log [n]` shows the last `n` actions (default 20), `--json` for raw entries.
+4. `tuxbutler retention 90` keeps the audit log 90 days instead of 30. Older day files are
+   deleted automatically.
+
+## 8. Update
+
+Download again (step 3), then run the install again (step 4). The setup is safe to repeat and
+replaces the installed code and service files.
+
+## 9. Uninstall
+
+```sh
+sudo sh ~/tuxbutler/dev/uninstall.sh            # keeps the audit log
+sudo sh ~/tuxbutler/dev/uninstall.sh --purge    # deletes the audit log too
+```
+
+This removes services, AppArmor profile, auditd rules, user and group, and restores the
+previous mode of your home directory. Packages are only removed if the setup installed them
+and nothing else depends on them.
+
+## 10. Troubleshooting
+
+1. **"Nur Ubuntu 24.04"**: wrong Ubuntu version; only 24.04 is supported in the alpha.
+2. **"Per sudo aus deinem Benutzerkonto starten"**: run with `sudo` from your normal account,
+   not from a root shell.
+3. **`tuxbutler` says permission denied on the socket**: log out and in again (step 5).
+4. **Broker not running**: `journalctl -u tuxbutler-brokerd -n 50` shows why.
+5. **Security tests red**: send the log `~/tuxbutler-m1-test.log` along with your report.

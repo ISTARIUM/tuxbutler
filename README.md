@@ -22,6 +22,8 @@ with Windows; partitions are never changed.
 
 ## Trying the alpha
 
+Step by step, starting from an installed Ubuntu: [`docs/install.md`](docs/install.md).
+
 Ubuntu 24.04 only, needs root. The script shows what it will change and asks before it starts;
 `dev/uninstall.sh` undoes everything except the audit log (`--purge` deletes that too).
 
