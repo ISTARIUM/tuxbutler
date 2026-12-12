@@ -1,0 +1,392 @@
+"""The owner's side of a chat, without any UI: turns over chat.sock, broker approvals over
+approve.sock, butler actions run in-process as the owner (spec §4.3, concept-butler §5).
+
+Front ends (`tuxbutler chat`, `tuxbutler-app`) subclass `UI` and get called back. `UI.ask`
+answers with True/False/None (blocking, the terminal) or a concurrent.futures.Future
+(the desktop app, resolved later from its main loop). Nothing here ever approves by itself.
+"""
+
+from __future__ import annotations
+
+import os
+import queue
+import socket
+import threading
+from concurrent.futures import CancelledError, Future, InvalidStateError
+from concurrent.futures import TimeoutError as FutureTimeout
+from dataclasses import dataclass, field
+
+from .butler import READ, Butler, Rejected
+from .client import Client, access_hint
+from .display import args_line, tool_line
+from .protocol import BUTLER_MAX_LINE
+
+CHAT_SOCK = "/run/tuxbutler/chat.sock"
+APPROVE_SOCK = "/run/tuxbutler/approve.sock"
+# Elevated approval: the broker's polkit check may take 120 s (the owner types a password).
+PASSWORD_WAIT = 150
+NO_PROMPT = "no password prompt available: run this from the desktop session"
+
+
+class Unavailable(Exception):
+    """chat.sock cannot be reached; the message says what the owner can do."""
+
+
+@dataclass
+class Prompt:
+    """One question to the owner. `kind`: broker | elevated | butler."""
+    kind: str
+    title: str
+    args: str = ""
+    command: str = ""
+    reason: str = ""
+    diff: str = ""
+    request: str = ""
+    expires_in: int | None = None
+    handle: object = field(default=None, compare=False)  # for the front end (e.g. its card)
+
+
+class UI:
+    """Callbacks from the session. May be called from worker threads."""
+
+    def text(self, text: str) -> None: ...
+    def tool(self, line: str) -> None: ...
+    def error(self, text: str) -> None: ...
+    def note(self, text: str) -> None: ...
+
+    def ask(self, prompt: Prompt):
+        """True = allow, False = deny, None = no answer; or a Future of one of these."""
+        return False
+
+    def decided(self, prompt: Prompt, result: str, warning: str = "") -> None: ...
+    def turn_done(self, status: str, detail: str = "") -> None: ...
+
+
+def resolve(answer, stop: threading.Event | None = None, tick: float = 0.2):
+    """The owner's answer, waiting on a Future if needed. None if stopped or cancelled."""
+    if not isinstance(answer, Future):
+        return answer
+    while True:
+        try:
+            return answer.result(timeout=tick)
+        except FutureTimeout:
+            if stop is not None and stop.is_set():
+                answer.cancel()
+                return None
+        except CancelledError:
+            return None
+
+
+def should_notify(kind: str, window_active: bool) -> bool:
+    """Desktop notification: only for what needs the owner, and only if they are elsewhere."""
+    return not window_active and kind in ("approval", "turn_done")
+
+
+def broker_prompt(p: dict) -> Prompt:
+    if p.get("tier") == "elevated":
+        args = p.get("args") or {}
+        return Prompt("elevated", "Administrator command requested", command=str(args.get("command", "")),
+                      reason=str(p.get("reason") or args.get("reason") or ""), request=p["request"],
+                      expires_in=p.get("expires_in"))
+    return Prompt("broker", str(p.get("action")), args=args_line(p.get("args")), request=p["request"],
+                  expires_in=p.get("expires_in"))
+
+
+class Approvals:
+    """Asks the owner about new pending broker requests. Safe to call from several threads:
+    an overlapping check is skipped, answers given later (Futures) are sent on their own
+    connection."""
+
+    def __init__(self, path: str, ui: UI):
+        self.path, self.ui = path, ui
+        self.seen: set[str] = set()
+        self.open: dict[str, tuple[Prompt, Future]] = {}  # asked, answer still outstanding
+        self.client: Client | None = None
+        self._lock = threading.Lock()
+
+    def check(self) -> None:
+        if not self._lock.acquire(blocking=False):
+            return
+        try:
+            try:
+                if self.client is None:
+                    self.client = Client(self.path, timeout=5)
+                items = self.client.request("pending").get("pending", [])
+            except OSError:
+                self.client = None
+                return
+            live = {p["request"] for p in items}
+            for rid in [r for r in self.open if r not in live]:
+                prompt, fut = self.open.pop(rid)
+                if fut.cancel():  # unanswered and gone: expired, or decided elsewhere
+                    self.ui.decided(prompt, "expired or decided elsewhere")
+            for p in items:
+                if p["request"] in self.seen:
+                    continue
+                self.seen.add(p["request"])
+                prompt = broker_prompt(p)
+                answer = self.ui.ask(prompt)
+                if isinstance(answer, Future):
+                    self.open[prompt.request] = (prompt, answer)
+                    answer.add_done_callback(lambda f, pr=prompt: self._answered_later(pr, f))
+                    continue
+                if answer is None:
+                    continue
+                if not self.decide(self.client, prompt, answer):
+                    self.client = None
+                    return
+        finally:
+            self._lock.release()
+
+    def _answered_later(self, prompt: Prompt, fut: Future) -> None:
+        if fut.cancelled():
+            return
+        answer = fut.result()
+        if answer is None:
+            return
+
+        def send():
+            self.open.pop(prompt.request, None)
+            try:
+                c = Client(self.path, timeout=5)
+            except OSError as e:
+                self.ui.decided(prompt, "", warning=f"approval not delivered: {e}")
+                return
+            try:
+                self.decide(c, prompt, answer)
+            finally:
+                c.close()
+        threading.Thread(target=send, daemon=True).start()
+
+    def decide(self, c: Client, prompt: Prompt, ok: bool) -> bool:
+        """Send one decision. False if the connection failed (reported to the UI)."""
+        elevated = prompt.kind == "elevated"
+        if ok and elevated:
+            # The broker waits for the password dialog before it answers.
+            c.sock.settimeout(PASSWORD_WAIT)
+        try:
+            res = c.request("approve" if ok else "deny", request=prompt.request)
+            c.sock.settimeout(5)
+        except OSError as e:
+            self.ui.decided(prompt, "", warning=f"approval not delivered: {e}")
+            return False
+        if elevated and res.get("error") == "password not confirmed":
+            no_display = not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+            self.ui.decided(prompt, "denied: password not confirmed", NO_PROMPT if no_display else "")
+            return True
+        status = res.get("status", res.get("error"))
+        if status == "unknown":
+            status = "expired or decided elsewhere"
+        self.ui.decided(prompt, str(status))
+        return True
+
+
+class Session:
+    """One owner's conversation with the agent. `turn()` blocks: run it off any UI thread."""
+
+    def __init__(self, ui: UI, path: str = CHAT_SOCK, approve_path: str = APPROVE_SOCK,
+                 butler: Butler | None = None, tick: float = 1.0):
+        self.ui, self.path, self.approve_path, self.tick = ui, path, approve_path, tick
+        self._butler = butler
+        self.stop_event = threading.Event()
+        self.approvals = Approvals(approve_path, ui)
+        self.chat: Client | None = None
+        self.busy = False
+        self._io = threading.Lock()  # one request at a time on chat.sock
+
+    @property
+    def butler(self) -> Butler:
+        if self._butler is None:
+            self._butler = Butler()
+        return self._butler
+
+    # --- chat.sock ----------------------------------------------------------------------
+    def connect(self) -> Client:
+        try:
+            c = Client(self.path, max_line=BUTLER_MAX_LINE)
+        except PermissionError:
+            raise Unavailable("No access: " + access_hint()) from None
+        except (FileNotFoundError, ConnectionRefusedError):
+            raise Unavailable("The tuxbutler agent is not running.") from None
+        try:
+            hello = c.hello()
+        except (OSError, ValueError) as e:
+            c.close()
+            raise Unavailable(f"Agent refused the connection: {e}") from None
+        if hello.get("type") != "hello":
+            c.close()
+            raise Unavailable(f"Agent refused the connection: {hello.get('error')}")
+        self.chat = c
+        return c
+
+    def _request(self, type: str) -> dict:
+        with self._io:
+            if self.chat is None:
+                self.connect()
+            try:
+                return self.chat.request(type)
+            except (OSError, ValueError):
+                self.chat = None
+                self.connect()
+                return self.chat.request(type)
+
+    def status(self) -> dict:
+        """installed / logged_in of the agent backend."""
+        return self._request("status")
+
+    def new(self) -> None:
+        self._request("new")
+
+    def close(self) -> None:
+        if self.chat is not None:
+            self.chat.close()
+            self.chat = None
+
+    # --- a turn -------------------------------------------------------------------------
+    def stop(self) -> None:
+        """Cancel the running turn (the desktop's Stop, the terminal's Ctrl-C). Thread-safe."""
+        if not self.busy:
+            return
+        self.stop_event.set()
+        c = self.chat
+        if c is not None:
+            try:
+                c.sock.shutdown(socket.SHUT_WR)  # closing our side ends the turn on the agent
+            except OSError:
+                pass
+
+    def turn(self, text: str) -> str:
+        """Send one message and wait for the answer, asking approvals meanwhile.
+        Returns ok | busy | cancelled | lost | error (also passed to `UI.turn_done`)."""
+        with self._io:
+            if self.chat is None:
+                self.connect()
+            c = self.chat
+            self.stop_event.clear()
+            self.busy = True
+            try:
+                status, detail = self._turn(c, text)
+            finally:
+                self.busy = False
+        self.ui.turn_done(status, detail)
+        return status
+
+    def _turn(self, c: Client, text: str) -> tuple[str, str]:
+        box: dict = {}
+        calls: queue.Queue = queue.Queue()
+
+        def on_event(ev):
+            # Butler questions are answered on the turn's thread, so a stop reaches them.
+            kind = ev.get("event")
+            if kind == "butler":
+                calls.put(ev)
+            elif kind == "text":
+                self.ui.text(ev.get("text", ""))
+            elif kind == "tool":
+                self.ui.tool(tool_line(ev))
+            elif kind == "error":
+                self.ui.error(str(ev.get("text")))
+
+        def run():
+            try:
+                box["res"] = c.request("chat", on_event=on_event, text=text)
+            except (OSError, ValueError) as e:
+                box["err"] = e
+
+        t = threading.Thread(target=run, daemon=True)
+        t.start()
+        try:
+            while t.is_alive() and not self.stop_event.is_set():
+                try:
+                    ev = calls.get(timeout=self.tick)
+                except queue.Empty:
+                    if t.is_alive() and not self.stop_event.is_set():
+                        self.approvals.check()
+                    continue
+                result = self.butler_answer(ev)
+                if result is None:
+                    continue  # stopped while asking
+                try:
+                    c.send("butler_result", call=ev.get("call"), result=result)
+                except (OSError, ValueError):
+                    pass  # connection gone; the chat thread reports it
+        except KeyboardInterrupt:
+            self.stop_event.set()
+        if self.stop_event.is_set():
+            try:
+                c.sock.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+            t.join(10)
+            c.close()
+            self.chat = None
+            self._reconnect()
+            return "cancelled", ""
+        res = box.get("res") or {}
+        status = res.get("status")
+        if "err" in box:
+            c.close()
+            self.chat = None
+            self._reconnect()
+            return "lost", str(box["err"])
+        if status == "busy":
+            return "busy", "The agent is busy with another chat. Try again in a moment."
+        if res.get("type") == "error" or status not in ("ok", None):
+            return "error", str(res.get("error") or status)
+        return "ok", ""
+
+    def _reconnect(self) -> None:
+        try:
+            self.connect()
+        except Unavailable:
+            self.chat = None  # the next turn or status tries again and reports it
+
+    def butler_answer(self, ev: dict) -> dict | None:
+        """Check, ask (unless read-only) and run one owner-account action; the result for
+        agentd. None if the turn was stopped while asking (nothing ran, nothing to send)."""
+        butler = self.butler
+        try:
+            req = butler.classify(ev.get("action"), ev.get("args"))
+        except Rejected as e:
+            self.ui.note(f"butler refused: {e}")
+            return {"status": "rejected", "error": str(e)}
+        if req.tier == READ:
+            self.ui.note(f"butler: {req.summary}")
+            return butler.run(req)
+        prompt = Prompt("butler", req.summary, diff=req.diff or "", request=str(ev.get("call", "")))
+        answer = resolve(self.ui.ask(prompt), self.stop_event)
+        if answer is None:
+            self.ui.decided(prompt, "not answered (stopped)")
+            return None
+        if not answer:
+            self.ui.decided(prompt, "denied")
+            return {"status": "denied"}
+        try:
+            res = butler.run(req)
+        except OSError as e:  # e.g. the owner log is not writable
+            res = {"status": "failed", "error": str(e)}
+        self.ui.decided(prompt, f"{res.get('status')}{': ' + res['error'] if res.get('error') else ''}")
+        return res
+
+    # --- approve.sock and the owner log, outside turns --------------------------------
+    def audit_tail(self, n: int = 50) -> list[dict]:
+        """The broker's recent audit records (what `tuxbutler log` shows)."""
+        try:
+            with Client(self.approve_path, timeout=5) as c:
+                res = c.request("audit_tail", n=n)
+        except PermissionError:
+            raise Unavailable("No access: " + access_hint()) from None
+        except OSError:
+            raise Unavailable("The broker is not running.") from None
+        if res.get("type") == "error" or res.get("status") not in ("ok", None):
+            raise Unavailable(str(res.get("error") or res.get("status")))
+        return res.get("records", [])
+
+
+def set_result(fut: Future, value) -> bool:
+    """Resolve a Future from the UI; False if it was cancelled meanwhile (expired, stopped)."""
+    try:
+        fut.set_result(value)
+        return True
+    except InvalidStateError:
+        return False

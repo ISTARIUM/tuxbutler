@@ -34,7 +34,8 @@ else
     echo "Audit log kept in /var/log/tuxbutler (delete with --purge)."
 fi
 rm -rf /run/tuxbutler /run/tuxbutler-test /var/lib/tuxbutler-broker
-rm -f /usr/local/bin/tuxbutler /usr/local/bin/tuxbutler-login
+rm -f /usr/local/bin/tuxbutler /usr/local/bin/tuxbutler-login /usr/local/bin/tuxbutler-app
+rm -f /usr/share/applications/eu.istarium.tuxbutler.desktop
 rm -rf /usr/lib/tuxbutler
 
 id tuxbutler >/dev/null 2>&1 && userdel tuxbutler

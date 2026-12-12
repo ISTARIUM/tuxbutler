@@ -134,6 +134,7 @@ def main(argv=None) -> int:
     p.add_argument("days", nargs="?", type=int)
     p = sub.add_parser("chat", help="chat with the agent in this terminal")
     p.add_argument("--new", action="store_true", help="start a new conversation")
+    sub.add_parser("app", help="open the desktop window (chat, approvals, logs)")
     sub.add_parser("undo", help="undo the last change tuxbutler made in your account")
     p = sub.add_parser("butler-log", help="recent changes tuxbutler made in your account")
     p.add_argument("n", nargs="?", type=int, default=20)
@@ -142,6 +143,13 @@ def main(argv=None) -> int:
     if a.cmd == "chat":
         from .chat import run
         return run(new=a.new)
+    if a.cmd == "app":
+        try:  # GTK only here: the rest of the CLI stays stdlib
+            from .app import main as app_main
+        except (ImportError, ValueError) as e:
+            sys.exit(f"The desktop app needs python3-gi, gir1.2-gtk-4.0 and gir1.2-adw-1 ({e}). "
+                     f"Use: tuxbutler chat")
+        return app_main()
     if a.cmd in ("undo", "butler-log"):
         # Owner side only: the butler log lives in your own account, no socket involved.
         from .butler import Butler

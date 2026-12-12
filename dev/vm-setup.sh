@@ -18,6 +18,11 @@ install -d -m 0700 "$STATE"
 [ -f "$STATE/owner" ] || echo "$OWNER" >"$STATE/owner"
 [ -f "$STATE/home-mode" ] || stat -c %a "$HOME_DIR" >"$STATE/home-mode"
 PKGS="auditd apparmor-utils python3-pytest curl"
+# Desktop app (GTK 4/libadwaita): only on a machine with a desktop. Ubuntu desktop ships most
+# of it; a server VM gets no GUI stack, there `tuxbutler chat` stays the front end.
+if dpkg-query -W -f='${Status}' gnome-shell 2>/dev/null | grep -q "install ok installed"; then
+    PKGS="$PKGS python3-gi gir1.2-gtk-4.0 gir1.2-adw-1"
+fi
 if [ ! -f "$STATE/new-packages" ]; then
     for p in $PKGS; do
         dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -q "install ok installed" || echo "$p"
@@ -41,9 +46,11 @@ find /usr/lib/tuxbutler -name __pycache__ -prune -exec rm -rf {} +
 chown -R root:root /usr/lib/tuxbutler
 chmod -R go-w /usr/lib/tuxbutler
 install -m 0755 bin/tuxbutler-brokerd bin/tuxbutler bin/tuxbutler-agentd bin/tuxbutler-mcp \
-    bin/tuxbutler-login /usr/lib/tuxbutler/bin/
+    bin/tuxbutler-login bin/tuxbutler-app /usr/lib/tuxbutler/bin/
 ln -sf /usr/lib/tuxbutler/bin/tuxbutler /usr/local/bin/tuxbutler
 ln -sf /usr/lib/tuxbutler/bin/tuxbutler-login /usr/local/bin/tuxbutler-login
+ln -sf /usr/lib/tuxbutler/bin/tuxbutler-app /usr/local/bin/tuxbutler-app
+install -m 0644 packaging/desktop/eu.istarium.tuxbutler.desktop /usr/share/applications/
 
 # Claude Code for the agent user (official installer, lands in /var/lib/tuxbutler/.local).
 if [ ! -x /var/lib/tuxbutler/.local/bin/claude ]; then
@@ -70,4 +77,4 @@ systemctl restart tuxbutler-agentd.socket tuxbutler-agentd.service
 
 echo "Setup done. Reboot (group tuxbutler-users), then:"
 echo "  sudo tuxbutler-login     # once: sign the agent in to Claude"
-echo "  tuxbutler chat"
+echo "  tuxbutler chat          # or the app: tuxbutler-app (\"tuxbutler\" in the app grid)"

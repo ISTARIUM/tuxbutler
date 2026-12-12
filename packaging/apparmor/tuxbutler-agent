@@ -29,4 +29,12 @@ profile tuxbutler-agent flags=(attach_disconnected) {
   # session bus belongs to the owner. The broker socket is the only way to the system.
   deny dbus,
   deny /run/dbus/system_bus_socket rw,
+  # The owner's display (concept-butler §5): X11 lets any client read keys and fake clicks,
+  # e.g. on the app's Allow button. Path sockets here; Wayland and the session bus live in
+  # /run/user (denied above). Abstract sockets are not files: they need the unix rules,
+  # and PrivateTmp does not hide them (they belong to the network namespace).
+  deny /tmp/.X11-unix/** rw,
+  deny /tmp/.ICE-unix/** rw,
+  deny unix (connect, send, receive) type=stream peer=(addr="@/tmp/.X11-unix/*"),
+  deny unix (connect, send, receive) type=stream peer=(addr="@/tmp/.ICE-unix/*"),
 }
