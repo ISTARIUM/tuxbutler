@@ -16,6 +16,7 @@ from tuxbutler.agentd import Agent, ClaudeCode, listen_socket, serve
 from tuxbutler.audit import AuditLog
 from tuxbutler.broker import Broker
 from tuxbutler.brokerd import start_servers
+from tuxbutler.butler import ACTIONS as USER_ACTIONS
 from tuxbutler.chat import plain, show
 from tuxbutler.client import Client
 from tuxbutler.mcp import Server
@@ -33,7 +34,7 @@ class Approver(FakePolicy):
 # --- tools --------------------------------------------------------------------
 def test_every_action_is_a_described_tool():
     listed = {t["name"]: t for t in tools.tool_list()}
-    assert set(listed) == {tools.tool_name(n) for n in [*ACTIONS, "audit.retention"]}
+    assert set(listed) == {tools.tool_name(n) for n in [*ACTIONS, "audit.retention", *USER_ACTIONS]}
     for name, t in listed.items():
         assert re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name)
         assert t["description"] and t["inputSchema"]["additionalProperties"] is False
@@ -66,7 +67,7 @@ def test_mcp_handshake_and_list(tmp_path):
                    {"jsonrpc": "2.0", "id": 3, "method": "resources/list"})
     assert [r.get("id") for r in replies] == [1, 2, 3, None]
     assert replies[0]["result"]["protocolVersion"] == "2025-03-26"
-    assert len(replies[1]["result"]["tools"]) == len(ACTIONS) + 1
+    assert len(replies[1]["result"]["tools"]) == len(ACTIONS) + 1 + len(USER_ACTIONS)
     assert replies[2]["error"]["code"] == -32601
     assert replies[3]["error"]["code"] == -32700
 
@@ -347,6 +348,130 @@ def test_chat_strips_markdown_the_model_slips_in():
     assert "**" not in out and "`" not in out and "#" not in out
     assert "libwoff1" in out and "weg" in out and "sudo ls /x" in out and "tuxbutler log" in out
     assert "2 * 3 = 6" in out
+
+
+# --- butler routing (owner-account actions) ---------------------------------------------
+class OwnerAndAgent(Approver):
+    """The test process plays both the owner's chat and the agent's MCP server."""
+
+    def may_call(self, peer):
+        return peer.uid == ME
+
+
+GET = {"schema": "org.gnome.desktop.interface", "key": "color-scheme"}
+
+
+class ButlerBackend(FakeBackend):
+    """A turn whose model calls one user_* tool through the real MCP server."""
+
+    def __init__(self, sock):
+        super().__init__()
+        self.sock, self.results = sock, []
+
+    async def turn(self, text, session, emit):
+        self.calls.append((text, session))
+        srv = Server("/nonexistent/broker.sock", self.sock)
+        self.results.append(await asyncio.to_thread(srv.call_tool, "user_setting_get", GET))
+        return "s1"
+
+
+def run_butler(tmp_path, fn, backend_for=None, policy=None):
+    chat_path, butler_path = str(tmp_path / "chat.sock"), str(tmp_path / "butler.sock")
+    backend = (backend_for or ButlerBackend)(butler_path)
+
+    async def scenario():
+        agent = Agent(backend, policy or OwnerAndAgent(ME + 1, APPROVER_GID), str(tmp_path))
+        servers = [await serve(agent, listen_socket(chat_path)),
+                   await agentd.serve_butler(agent, butler_path)]
+        try:
+            return await asyncio.to_thread(fn, chat_path, butler_path, agent)
+        finally:
+            for s in servers:
+                s.close()
+    return asyncio.run(scenario()), backend
+
+
+def test_butler_call_goes_to_the_running_chat_and_back(tmp_path):
+    def flow(chat_path, butler_path, agent):
+        seen = []
+        with Client(chat_path, timeout=5) as c:
+            def on_event(ev):
+                seen.append(ev)
+                # A stray answer first: must neither cancel the turn nor resolve the call.
+                c.send("butler_result", call="0000", result={"status": "ok", "output": "wrong"})
+                c.send("butler_result", call=ev["call"], result={"status": "ok", "output": "'prefer-dark'"})
+            res = c.request("chat", on_event=on_event, text="dark mode?")
+        return seen, res
+
+    (seen, res), backend = run_butler(tmp_path, flow)
+    assert res["status"] == "ok" and not backend.cancelled
+    ev = seen[0]
+    assert ev["event"] == "butler" and ev["action"] == "user.setting_get" and ev["args"] == GET
+    assert ev["id"] == 1 and re.fullmatch(r"[0-9a-f]{16}", ev["call"])
+    assert backend.results[0] == {"content": [{"type": "text", "text": "'prefer-dark'"}], "isError": False}
+    assert stat.S_IMODE(os.stat(tmp_path / "butler.sock").st_mode) == 0o600
+
+
+def test_butler_call_without_a_turn(tmp_path):
+    def flow(chat_path, butler_path, agent):
+        with Client(butler_path, timeout=5) as c:
+            return (c.request("call", action="user.setting_get", args=GET),
+                    c.request("call", action="pkg.install", args={}),
+                    c.request("chat", text="hi"))
+
+    (none, unknown, wrong_type), backend = run_butler(tmp_path, flow)
+    assert none["status"] == "error" and none["error"] == "no owner chat is open"
+    assert unknown["status"] == "rejected"
+    assert wrong_type["type"] == "error" and backend.calls == []
+
+
+def test_butler_socket_refuses_others(tmp_path):
+    def flow(chat_path, butler_path, agent):
+        with Client(butler_path, timeout=5) as c:
+            return c.request("call", action="user.setting_get", args=GET)
+
+    res, _ = run_butler(tmp_path, flow, policy=Approver(ME + 1, APPROVER_GID))
+    assert res["type"] == "error" and res["error"] == "not allowed"
+
+
+def test_cancelled_turn_fails_pending_butler_calls(tmp_path):
+    out = {}
+
+    class Waiting(FakeBackend):
+        def __init__(self, sock):
+            super().__init__(delay=30)
+
+    def flow(chat_path, butler_path, agent):
+        import socket
+        import threading
+        c = Client(chat_path, timeout=5)
+        c.send("chat", text="wallpaper")
+        time_left = 50
+        while agent.current is None and time_left:
+            threading.Event().wait(0.05)
+            time_left -= 1
+        srv = Server("/nonexistent/broker.sock", butler_path)
+        t = threading.Thread(target=lambda: out.update(r=srv.call_tool("user_setting_get", GET)))
+        t.start()
+        ev = {}
+        while ev.get("event") != "butler":  # skip the tool event; then Ctrl-C instead of answering
+            ev = json.loads(c.f.readline())
+        c.sock.shutdown(socket.SHUT_WR)
+        t.join(5)
+        c.close()
+        return ev
+
+    ev, backend = run_butler(tmp_path, flow, backend_for=Waiting)
+    assert ev["event"] == "butler" and backend.cancelled
+    assert out["r"]["isError"] and "cancelled" in out["r"]["content"][0]["text"]
+
+
+def test_backend_tells_mcp_where_the_butler_socket_is():
+    env = ClaudeCode("/x/claude", "/w", butler_sock="/s/butler.sock").env()
+    assert env["TUXBUTLER_BUTLER_SOCK"] == "/s/butler.sock"
+    assert ClaudeCode("/x/claude", "/w").env()["TUXBUTLER_BUTLER_SOCK"] == "/var/lib/tuxbutler/butler.sock"
+    from tuxbutler.agentd import SYSTEM_PROMPT
+    assert "user_session_info" in SYSTEM_PROMPT and "off limits for good" in SYSTEM_PROMPT
 
 
 def test_rl_prompt_hides_ansi_from_readline():

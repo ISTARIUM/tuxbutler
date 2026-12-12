@@ -87,6 +87,36 @@ def cmd_retention(c: Client, a) -> int:
     return 0
 
 
+def cmd_undo(b, a) -> int:
+    r = b.last_change()
+    if r is None:
+        print("Nothing to undo.")
+        return 1
+    answer = input(f"Undo: {r.get('summary')}? [y/N] ").strip().lower()
+    if answer not in ("y", "yes", "j", "ja"):
+        print("Not undone.")
+        return 1
+    res = b.undo_last()
+    print(res.get("output") or f"Error: {res.get('error')}")
+    return 0 if res.get("status") == "ok" else 1
+
+
+def cmd_butler_log(b, a) -> int:
+    records = b.history(a.n)
+    if not records:
+        print("No butler changes yet.")
+    for r in records:
+        if a.json:
+            print(json.dumps(r, ensure_ascii=False))
+            continue
+        what = "undo" if r.get("action") == "undo" else r.get("action", "")
+        line = f"{r.get('ts', '')[:19]}  {r.get('status', ''):7} {what:22} {r.get('summary') or ''}"
+        if r.get("error"):
+            line += f"  ({r['error']})"
+        print(line)
+    return 0
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="tuxbutler")
     ap.add_argument("--socket", default=APPROVE_SOCK, help=argparse.SUPPRESS)
@@ -104,10 +134,18 @@ def main(argv=None) -> int:
     p.add_argument("days", nargs="?", type=int)
     p = sub.add_parser("chat", help="chat with the agent in this terminal")
     p.add_argument("--new", action="store_true", help="start a new conversation")
+    sub.add_parser("undo", help="undo the last change tuxbutler made in your account")
+    p = sub.add_parser("butler-log", help="recent changes tuxbutler made in your account")
+    p.add_argument("n", nargs="?", type=int, default=20)
+    p.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
     if a.cmd == "chat":
         from .chat import run
         return run(new=a.new)
+    if a.cmd in ("undo", "butler-log"):
+        # Owner side only: the butler log lives in your own account, no socket involved.
+        from .butler import Butler
+        return (cmd_undo if a.cmd == "undo" else cmd_butler_log)(Butler(), a)
     handler = {"pending": cmd_pending, "approve": cmd_decide, "deny": cmd_decide, "log": cmd_log,
                "retention": cmd_retention}
     with _connect(a.socket) as c:

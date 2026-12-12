@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from .actions import ACTIONS, Action, Param
+from .butler import ACTIONS as USER_ACTIONS
 from .settings import RETENTION_DAYS
 from .validate import IntRange, OneOf, Pattern
 
@@ -38,6 +39,39 @@ DESCRIPTIONS = {
     "sys.hostname": "Set the computer name.",
     "power.reboot": "Restart the computer.",
     "audit.retention": "Change how many days the audit log is kept.",
+}
+
+# Owner-account actions (butler, concept-butler §3). They run in the owner's chat program.
+USER_DESCRIPTIONS = {
+    "user.session_info": "Session type of the owner's desktop (x11 or wayland) and the desktop name. "
+                         "Read it before proposing display settings.",
+    "user.setting_list": "List the owner's desktop settings in one allowlisted gsettings schema.",
+    "user.setting_get": "Read one of the owner's desktop settings (gsettings).",
+    "user.setting_set": "Change one of the owner's desktop settings (gsettings, allowlisted schemas only; "
+                        "wallpapers only from /usr/share/backgrounds).",
+    "user.setting_reset": "Reset one of the owner's desktop settings to its default.",
+    "user.shortcut_list": "List the owner's custom keyboard shortcuts.",
+    "user.shortcut_add": "Add a keyboard shortcut that opens an installed app (never a command).",
+    "user.shortcut_remove": "Remove a keyboard shortcut that tuxbutler added.",
+    "user.apps_list": "List the apps installed for the owner (desktop id and name).",
+    "user.default_app_get": "Which app opens a file type or link type for the owner.",
+    "user.default_app_set": "Set the app that opens a file type, or http/https/mailto links.",
+    "user.autostart_list": "List what starts when the owner logs in.",
+    "user.autostart_add": "Start an installed app when the owner logs in.",
+    "user.autostart_remove": "Stop an app from starting at login (entries tuxbutler added, or system entries).",
+    "user.extension_list": "List the owner's GNOME Shell extensions and whether they are on.",
+    "user.extension_enable": "Turn on an installed GNOME Shell extension.",
+    "user.extension_disable": "Turn off a GNOME Shell extension.",
+    "user.config_read": "Read one allowlisted app config file below ~/.config (e.g. kitty/kitty.conf).",
+    "user.config_write": "Replace one allowlisted app config file below ~/.config with new content "
+                         "(send the complete file).",
+    "user.undo": "Undo the last change tuxbutler made in the owner's account.",
+}
+
+USER_TIER_NOTE = {
+    "read": "",
+    "approve": " Asks the owner first, in their chat program.",
+    "approve_diff": " Asks the owner first and shows them the change as a diff.",
 }
 
 TIER_NOTE = {
@@ -83,8 +117,15 @@ def tool_list() -> list[dict]:
                             "required": [k for k, p in a.params.items() if p.required],
                             "additionalProperties": False},
         })
+    for name, (tier, params) in USER_ACTIONS.items():
+        tools.append({
+            "name": tool_name(name),
+            "description": USER_DESCRIPTIONS.get(name, name) + USER_TIER_NOTE[tier],
+            "inputSchema": {"type": "object", "properties": dict(params), "required": list(params),
+                            "additionalProperties": False},
+        })
     return tools
 
 
 def action_for(tool: str) -> str | None:
-    return next((n for n in all_actions() if tool_name(n) == tool), None)
+    return next((n for n in [*all_actions(), *USER_ACTIONS] if tool_name(n) == tool), None)

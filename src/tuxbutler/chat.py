@@ -2,17 +2,23 @@
 
 While the agent works, this program watches approve.sock itself and asks the owner
 directly. The agent never sees or answers that question.
+
+It is also the butler front end: owner-account actions arrive as `butler` events, are
+checked and run here as the owner (after asking, except reads), and answered on chat.sock.
 """
 
 from __future__ import annotations
 
 import json
+import queue
 import re
 import socket
 import sys
 import threading
 
+from .butler import READ, Butler, Rejected
 from .client import Client, access_hint
+from .protocol import BUTLER_MAX_LINE
 
 CHAT_SOCK = "/run/tuxbutler/chat.sock"
 APPROVE_SOCK = "/run/tuxbutler/approve.sock"
@@ -27,11 +33,14 @@ def rl_prompt(text: str) -> str:
 HELP = "Type your message. /new starts a new conversation, /exit or Ctrl-D quits."
 # Bare words too: people type "exit" and the agent cannot close the chat for them.
 EXIT_WORDS = {"/exit", "/quit", "exit", "quit"}
+YES = ("y", "yes", "j", "ja")
+# One question on the terminal at a time: broker approvals and butler approvals.
+ASK = threading.Lock()
 
 
 def _connect(path: str) -> Client:
     try:
-        return Client(path)
+        return Client(path, max_line=BUTLER_MAX_LINE)
     except PermissionError:
         sys.exit("No access: " + access_hint())
     except (FileNotFoundError, ConnectionRefusedError):
@@ -101,20 +110,57 @@ class Approvals:
             if p["request"] in self.seen:
                 continue
             self.seen.add(p["request"])
-            print(f"\n{BOLD}Approval needed:{RESET} {p['action']} {_args(p['args'])}")
-            answer = input(rl_prompt(f"{BOLD}Allow this? [y/N] {RESET}")).strip().lower()
-            ok = answer in ("y", "yes", "j", "ja")
+            with ASK:
+                print(f"\n{BOLD}Approval needed:{RESET} {p['action']} {_args(p['args'])}")
+                answer = input(rl_prompt(f"{BOLD}Allow this? [y/N] {RESET}")).strip().lower()
+            ok = answer in YES
             res = self.client.request("approve" if ok else "deny", request=p["request"])
             print(f"{DIM}  → {res.get('status', res.get('error'))}{RESET}", flush=True)
 
 
-def turn(c: Client, text: str, approvals: Approvals, path: str = CHAT_SOCK) -> Client:
+def butler_answer(butler: Butler, ev: dict) -> dict:
+    """Check, ask (unless read-only) and run one owner-account action; the result for agentd."""
+    try:
+        req = butler.classify(ev.get("action"), ev.get("args"))
+    except Rejected as e:
+        print(f"{DIM}  · butler refused: {e}{RESET}", flush=True)
+        return {"status": "rejected", "error": str(e)}
+    if req.tier == READ:
+        print(f"{DIM}  · butler: {req.summary}{RESET}", flush=True)
+        return butler.run(req)
+    with ASK:
+        print(f"\n{BOLD}Approval needed (your account):{RESET} {req.summary}")
+        if req.diff:
+            print(req.diff.rstrip("\n"))
+        answer = input(rl_prompt(f"{BOLD}Allow this? [y/N] {RESET}")).strip().lower()
+    if answer not in YES:
+        print(f"{DIM}  → denied{RESET}", flush=True)
+        return {"status": "denied"}
+    try:
+        res = butler.run(req)
+    except OSError as e:  # e.g. the owner log is not writable
+        res = {"status": "failed", "error": str(e)}
+    print(f"{DIM}  → {res.get('status')}{': ' + res['error'] if res.get('error') else ''}{RESET}",
+          flush=True)
+    return res
+
+
+def turn(c: Client, text: str, approvals: Approvals, path: str = CHAT_SOCK,
+         butler: Butler | None = None) -> Client:
     """Send one message and wait for the answer, asking approvals meanwhile."""
     box: dict = {}
+    calls: queue.Queue = queue.Queue()
+
+    def on_event(ev):
+        # Butler questions are answered on the main thread, so Ctrl-C reaches them.
+        if ev.get("event") == "butler":
+            calls.put(ev)
+        else:
+            show(ev)
 
     def run():
         try:
-            box["res"] = c.request("chat", on_event=show, text=text)
+            box["res"] = c.request("chat", on_event=on_event, text=text)
         except (OSError, ValueError) as e:
             box["err"] = e
 
@@ -122,9 +168,17 @@ def turn(c: Client, text: str, approvals: Approvals, path: str = CHAT_SOCK) -> C
     t.start()
     try:
         while t.is_alive():
-            t.join(1.0)
-            if t.is_alive():
-                approvals.check()
+            try:
+                ev = calls.get(timeout=1.0)
+            except queue.Empty:
+                if t.is_alive():
+                    approvals.check()
+                continue
+            result = butler_answer(butler or Butler(), ev)
+            try:
+                c.send("butler_result", call=ev.get("call"), result=result)
+            except (OSError, ValueError):
+                pass  # connection gone; the chat thread reports it
     except KeyboardInterrupt:
         # Closing our side ends the turn on the agent; start a fresh connection.
         try:
@@ -170,6 +224,7 @@ def run(new: bool = False, path: str = CHAT_SOCK, approve_path: str = APPROVE_SO
     except ImportError:
         pass
     approvals = Approvals(approve_path)
+    butler = Butler()
     print(f"{BOLD}tuxbutler{RESET} chat. {HELP}")
     while True:
         try:
@@ -189,4 +244,4 @@ def run(new: bool = False, path: str = CHAT_SOCK, approve_path: str = APPROVE_SO
         if text == "/help":
             print(HELP)
             continue
-        c = turn(c, text, approvals, path)
+        c = turn(c, text, approvals, path, butler)

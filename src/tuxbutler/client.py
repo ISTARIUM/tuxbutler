@@ -7,9 +7,10 @@ import itertools
 import os
 import pwd
 import socket
+import threading
 from typing import Callable
 
-from .protocol import PROTOCOL_VERSION, decode, encode
+from .protocol import MAX_LINE, PROTOCOL_VERSION, decode, encode
 
 
 GROUP = "tuxbutler-users"
@@ -32,19 +33,28 @@ def access_hint() -> str:
 
 
 class Client:
-    def __init__(self, path: str, timeout: float | None = None):
+    def __init__(self, path: str, timeout: float | None = None, max_line: int = MAX_LINE):
         self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.sock.settimeout(timeout)
         self.sock.connect(path)
         self.f = self.sock.makefile("rwb")
+        self.max_line = max_line
         self._ids = itertools.count(1)
+        # request() may be iterating in one thread while another replies (butler results).
+        self._wlock = threading.Lock()
+
+    def send(self, type: str, **payload) -> int:
+        """Write one message without waiting for an answer. Thread-safe. Returns its id."""
+        with self._wlock:
+            mid = next(self._ids)
+            self.f.write(encode({"id": mid, "type": type, **payload}))
+            self.f.flush()
+        return mid
 
     def request(self, type: str, on_event: Callable[[dict], None] | None = None, **payload) -> dict:
-        mid = next(self._ids)
-        self.f.write(encode({"id": mid, "type": type, **payload}))
-        self.f.flush()
+        mid = self.send(type, **payload)
         for line in self.f:
-            msg = decode(line, require_id=False) if line.strip() else None
+            msg = decode(line, require_id=False, max_len=self.max_line) if line.strip() else None
             if msg is None:
                 continue
             if msg.get("id") is None and msg["type"] == "error":

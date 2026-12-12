@@ -2,18 +2,23 @@
 
 Runs inside the agent sandbox as a child of Claude Code. It has no rights of its own:
 everything goes over broker.sock, where the broker validates, asks for approval and logs.
+Owner-account actions (user.*) go to agentd's butler.sock instead; agentd hands them to the
+owner's chat program, which validates, asks and runs them as the owner.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import sys
 
 from . import __version__
 from .client import Client
+from .protocol import BUTLER_MAX_LINE
 from .tools import action_for, tool_list
 
 BROKER_SOCK = "/run/tuxbutler/broker.sock"
+BUTLER_SOCK = "/var/lib/tuxbutler/butler.sock"
 PROTOCOL = "2025-06-18"
 
 
@@ -26,14 +31,36 @@ def _text(result: dict) -> str:
     return json.dumps({k: v for k, v in result.items() if k != "type"}, ensure_ascii=False)
 
 
+def _butler_text(result: dict) -> str:
+    status = result.get("status")
+    if status == "ok":
+        return result.get("output") or "done"
+    if status == "denied":
+        return "denied: the owner did not approve this."
+    return f"{status}: {result.get('error') or 'no details'}"
+
+
 class Server:
-    def __init__(self, broker_sock: str = BROKER_SOCK):
+    def __init__(self, broker_sock: str = BROKER_SOCK, butler_sock: str | None = None):
         self.broker_sock = broker_sock
+        self.butler_sock = butler_sock or os.environ.get("TUXBUTLER_BUTLER_SOCK") or BUTLER_SOCK
+
+    def call_butler(self, action: str, args) -> dict:
+        try:
+            with Client(self.butler_sock, max_line=BUTLER_MAX_LINE) as c:
+                res = c.request("call", action=action, args=args or {})
+        except OSError as e:
+            return {"content": [{"type": "text", "text": f"agent daemon not reachable: {e}"}],
+                    "isError": True}
+        return {"content": [{"type": "text", "text": _butler_text(res)}],
+                "isError": res.get("status") != "ok"}
 
     def call_tool(self, name: str, args) -> dict:
         action = action_for(name)
         if action is None:
             return {"content": [{"type": "text", "text": f"unknown tool: {name}"}], "isError": True}
+        if action.startswith("user."):
+            return self.call_butler(action, args)
         try:
             with Client(self.broker_sock) as c:
                 res = c.request("call", action=action, args=args or {})
