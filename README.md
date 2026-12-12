@@ -101,7 +101,7 @@ restores the previous permissions of your home directory.
    and paste, approval buttons and desktop notifications.
 2. **Butler for your account:** change your own settings (keyboard shortcuts, theme, mouse,
    default apps, autostart) after you approve each change, with undo. Your documents, browser,
-   mail and keys stay off limits.
+   mail and keys stay off limits, always. That is a fixed boundary, not a setting.
 3. **Extended approval:** commands outside the whitelist, only with two approvals (click and
    password), run in a sandbox with a snapshot before every change.
 4. Snapshots and a rescue mode that runs without AI or network, Wi-Fi, VPN and printer

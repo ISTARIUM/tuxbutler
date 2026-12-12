@@ -16,6 +16,12 @@ Plus a small desktop app that replaces the terminal chat.
 The core promise stays: **the agent never reads the owner's data.** Everything below is
 built so that promise is enforced by the system, not by the prompt.
 
+**Fixed scope (owner, 2026-12-12, not up for decision):** tuxbutler administers the system
+and the account settings, nothing else. Documents, browser profiles, mail, keyrings and keys
+are off limits for good, at every level and in every mode. Anyone who wants an AI helper
+for their own files installs a separate agent under their own account; that is their
+decision and not part of tuxbutler.
+
 ## 2. Where we are
 
 1. System changes: whitelist actions, tiers `read` / `change` / `confirm` / `never`,
@@ -35,7 +41,7 @@ after a local approval. The agent sees only the result ("done" / error), never f
 | U1 settings | gsettings/dconf keys from an allowlist of schemas, read current value + set | one click per change | shortcuts, dark mode, wallpaper from system set, mouse/touchpad, night light, dock, scaling, fonts, power profile |
 | U2 desktop integration | `.desktop` files, autostart entries, default apps (mime), GNOME extensions on/off | one click, shows what is created | "open PDFs with Okular", "start Signal at login" |
 | U3 app config files | single files under `~/.config/<app>/` from an allowlist of apps | click + diff shown first | editor or terminal config |
-| never | documents, browser profiles, mail, keyrings, `~/.ssh`, `~/.gnupg`, shell history, any free command in the account | - | - |
+| never (fixed boundary, see §1) | documents, browser profiles, mail, keyrings, `~/.ssh`, `~/.gnupg`, shell history, any free command in the account | - | - |
 
 1. Every user action is logged in the owner's own log (readable by the owner, not the agent).
 2. Every change stores the old value, so "undo the last change" works without snapshots.
@@ -127,9 +133,10 @@ a normal account: butler U1/U2 work, system actions are simply not granted.
    company IT installs the package; a policy file owned by root (e.g. `/etc/tuxbutler/policy`)
    sets which tiers exist on that machine: e.g. only `read` (diagnose, explain) plus butler,
    no `change`/`confirm`/`elevated`. Not changeable by user or agent.
-3. **Without any install by IT** (pure user mode) the agent would run as the user and lose
-   the separation from the user's files. Needs a user-level sandbox; open whether that holds
-   on Ubuntu (unprivileged user namespaces are restricted by AppArmor since 24.04).
+3. **No pure user mode (owner, 2026-12-12):** without an install by IT the agent would run
+   as the user and reach the user's files. That breaks the fixed boundary (§1), so it is out
+   of scope. tuxbutler always needs its own system user; a user-account-only agent is a
+   different product the user would choose and install separately.
 4. **Helpdesk value:** read-only diagnose + "send this report to IT" instead of a ticket
    saying "it doesn't work".
 5. **What a company will ask for:** own model endpoint (Bedrock/Vertex/Azure instead of a
