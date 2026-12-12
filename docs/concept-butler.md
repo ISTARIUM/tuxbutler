@@ -87,6 +87,21 @@ native, no extra download. Breaks "stdlib only" for the app alone; broker and ag
 stdlib. Alternative (local web page in the browser) rejected: browser sandbox, extra port,
 looks foreign.
 
+Display server: the app must work on both Wayland and the Xorg session (some users need Xorg,
+e.g. dictation tools that type into other windows; the owner's test laptop runs Xorg). GTK 4,
+gsettings and notifications work on both. What differs:
+
+1. X11 has no isolation between clients: any program in the session can read keystrokes and
+   fake clicks. An approval click alone is therefore weaker on Xorg; `elevated` keeps the
+   system password prompt (polkit) as the second factor, and the app should hint that Wayland
+   is the safer session.
+2. The agent user must never reach the owner's display: X auth cookie stays in the owner's
+   home, no `xhost` entry for it, AppArmor denies the X11 sockets. New security test.
+3. U1 differences: fractional scaling is a different key on Xorg, some extensions behave
+   differently. The butler reads the session type before proposing display settings.
+4. Ubuntu 24.04 still ships the Xorg session; newer Ubuntu releases dropped it for GNOME.
+   Fine for v1 (24.04 only), revisit for later targets.
+
 ## 6. Order
 
 1. App skeleton: chat window + approval cards (replaces terminal, solves copy/paste).
