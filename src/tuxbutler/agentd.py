@@ -51,7 +51,16 @@ How you work:
    answer. You cannot close the chat yourself. Your change log: the owner types
    "tuxbutler log" in a terminal, no password needed; you cannot read it. Your services are
    tuxbutler-brokerd and tuxbutler-agentd.
+12. A change the user stopped stays stopped. Never repeat or finish it on your own; check the
+   state, tell the user, and ask before trying again.
 """
+
+# Prepended to the next message after Ctrl-C: the killed turn left a dangling tool call in
+# the session, and the model otherwise picked the change up again unasked (laptop round 3).
+STOPPED_NOTE = (
+    "[Note from the chat program: the user stopped your previous answer with Ctrl-C. A change "
+    "you had started may have finished anyway. Do not repeat or continue it unless the user "
+    "asks for it in this message: check the current state first and tell the user.]\n\n")
 
 
 class ClaudeCode:
@@ -147,6 +156,7 @@ class Agent:
         self.backend, self.policy = backend, policy
         self.sessions_path = os.path.join(state_dir, "sessions.json")
         self.lock = asyncio.Lock()
+        self.stopped: set[int] = set()  # owners whose last turn was cancelled
         try:
             with open(self.sessions_path) as f:
                 self.sessions = {int(k): v for k, v in json.load(f).items()}
@@ -202,6 +212,7 @@ class Agent:
             return {"type": "result", "status": "ok", **await self.backend.status()}
         if t == "new":
             self.sessions.pop(peer.uid, None)
+            self.stopped.discard(peer.uid)
             self._save()
             return {"type": "result", "status": "ok"}
         if t == "chat":
@@ -218,6 +229,9 @@ class Agent:
         async def emit(ev):
             await send({"id": mid, "type": "event", **ev})
 
+        if peer.uid in self.stopped:
+            self.stopped.discard(peer.uid)
+            text = STOPPED_NOTE + text
         turn = asyncio.create_task(self.backend.turn(text, self.sessions.get(peer.uid), emit))
         # Anything from the client during a turn (or EOF) cancels it.
         watch = asyncio.create_task(reader.readline())
@@ -227,6 +241,7 @@ class Agent:
             turn.cancel()
             watch.cancel()
             await asyncio.gather(turn, watch, return_exceptions=True)
+            self.stopped.add(peer.uid)
             if watch in done and not watch.result():
                 return None  # client gone
             return {"type": "result", "status": "cancelled"}

@@ -206,6 +206,32 @@ def test_second_chat_is_busy_and_disconnect_cancels(tmp_path):
     assert busy["status"] == "busy"
     assert backend.cancelled
     assert after["status"] == "ok"
+    # The turn after Ctrl-C carries the note once, so the agent does not redo the change.
+    assert backend.calls[-1][0] == agentd.STOPPED_NOTE + "next"
+
+
+def test_note_after_cancel_is_sent_once(tmp_path):
+    def flow(path, agent):
+        import socket
+        import time
+        c1 = Client(path, timeout=5)
+        c1.f.write(b'{"id":1,"type":"chat","text":"remove gimp"}\n')
+        c1.f.flush()
+        time.sleep(0.3)
+        c1.sock.shutdown(socket.SHUT_WR)
+        time.sleep(0.3)
+        c1.close()
+        agent.backend.delay = 0
+        with Client(path, timeout=5) as c2:
+            c2.request("chat", text="status")
+            c2.request("chat", text="thanks")
+        return agent.stopped
+
+    stopped, backend = run_agent(tmp_path, Approver(ME + 1, APPROVER_GID), flow,
+                                 FakeBackend(delay=30))
+    texts = [t for t, _ in backend.calls]
+    assert texts == ["remove gimp", agentd.STOPPED_NOTE + "status", "thanks"]
+    assert stopped == set()
 
 
 # --- Claude Code backend ---------------------------------------------------------
