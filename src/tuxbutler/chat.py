@@ -17,6 +17,13 @@ from .client import Client, access_hint
 CHAT_SOCK = "/run/tuxbutler/chat.sock"
 APPROVE_SOCK = "/run/tuxbutler/approve.sock"
 DIM, BOLD, RESET = ("\033[2m", "\033[1m", "\033[0m") if sys.stdout.isatty() else ("", "", "")
+_ANSI = re.compile(r"\033\[[0-9;]*m")
+
+
+def rl_prompt(text: str) -> str:
+    """Prompt for input(): readline must not count ANSI codes as width, or long
+    input wraps onto itself instead of the next line. \\001/\\002 mark them."""
+    return _ANSI.sub(lambda m: f"\001{m.group(0)}\002", text)
 HELP = "Type your message. /new starts a new conversation, /exit or Ctrl-D quits."
 # Bare words too: people type "exit" and the agent cannot close the chat for them.
 EXIT_WORDS = {"/exit", "/quit", "exit", "quit"}
@@ -95,7 +102,7 @@ class Approvals:
                 continue
             self.seen.add(p["request"])
             print(f"\n{BOLD}Approval needed:{RESET} {p['action']} {_args(p['args'])}")
-            answer = input(f"{BOLD}Allow this? [y/N] {RESET}").strip().lower()
+            answer = input(rl_prompt(f"{BOLD}Allow this? [y/N] {RESET}")).strip().lower()
             ok = answer in ("y", "yes", "j", "ja")
             res = self.client.request("approve" if ok else "deny", request=p["request"])
             print(f"{DIM}  → {res.get('status', res.get('error'))}{RESET}", flush=True)
@@ -166,7 +173,8 @@ def run(new: bool = False, path: str = CHAT_SOCK, approve_path: str = APPROVE_SO
     print(f"{BOLD}tuxbutler{RESET} chat. {HELP}")
     while True:
         try:
-            text = input(f"\n{BOLD}you>{RESET} ").strip()
+            print()
+            text = input(rl_prompt(f"{BOLD}you>{RESET} ")).strip()
         except (EOFError, KeyboardInterrupt):
             print()
             return 0

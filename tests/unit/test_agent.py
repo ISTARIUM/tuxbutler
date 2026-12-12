@@ -347,3 +347,13 @@ def test_chat_strips_markdown_the_model_slips_in():
     assert "**" not in out and "`" not in out and "#" not in out
     assert "libwoff1" in out and "weg" in out and "sudo ls /x" in out and "tuxbutler log" in out
     assert "2 * 3 = 6" in out
+
+
+def test_rl_prompt_hides_ansi_from_readline():
+    # Unmarked ANSI codes make readline miscount the prompt width: long input
+    # then wraps onto the same line instead of the next one (laptop round 3).
+    from tuxbutler import chat
+    p = chat.rl_prompt("\033[1myou>\033[0m ")
+    assert p == "\001\033[1m\002you>\001\033[0m\002 "
+    assert chat.rl_prompt("plain> ") == "plain> "
+    assert "\n" not in p
