@@ -283,7 +283,8 @@ Release artefacts are versioned tarballs with SHA-256 sums; `install.sh` verifie
 ### 12.1 Update (alpha)
 Never from the agent. `tuxbutler update [--check] [--auto]` runs as root (`--check` as anyone);
 M4 replaces it with a `.deb` from an own apt repository.
-1. Source, fixed in code: GitLab release permalink `latest` of `mymuc/tuxbutler`, assets named
+1. Source, fixed in code: newest entry of the GitLab release list of `mymuc/tuxbutler` (public
+   while the repository is members-only; the `latest` permalink is not), assets named
    exactly `tuxbutler-<version>.tar.gz` and `.sig`. https only (redirects too), timeouts, size
    caps (API 1 MB, tarball 20 MB). Only a strictly newer version (a < b < rc < final) installs.
 2. Trust: SSH signature (`ssh-keygen -Y verify`, namespace `tuxbutler-release`, principal

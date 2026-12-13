@@ -3,7 +3,7 @@
 An AI agent that administers a Linux desktop for people without Linux knowledge
 (installs, settings, maintenance) without access to their personal data.
 
-> **Alpha (0.1.0a2).** Broker, isolation and terminal chat with the agent (needs a Claude
+> **Alpha (0.1.0a3).** Broker, isolation and terminal chat with the agent (needs a Claude
 > subscription). Desktop app, butler for your account settings and the extended approval are
 > built but not yet tested on real hardware. Snapshots, installer and Matrix chat follow.
 > Not ready for everyday use; only install it on a machine you can afford to reset.

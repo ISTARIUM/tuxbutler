@@ -1,6 +1,7 @@
 """Self-update from the latest signed release (spec §12.1). Root side only, never the agent.
 
-Source is fixed in code: the GitLab release permalink of mymuc/tuxbutler. A release is a
+Source is fixed in code: the newest entry of the GitLab release list of mymuc/tuxbutler (the
+list stays public while the repository is members-only; the permalink does not). A release is a
 `git archive` tarball plus an SSH signature (`ssh-keygen -Y sign`, namespace
 `tuxbutler-release`). It is verified against the signers file that is INSTALLED now, so a
 new release can only change the key if the old key signed it. No key, no ssh-keygen: no
@@ -42,7 +43,8 @@ from .audit import AuditLog
 from .executor import SAFE_ENV, SAFE_PATH
 
 # --- fixed source and trust -------------------------------------------------------------
-RELEASE_API = "https://gitlab.com/api/v4/projects/mymuc%2Ftuxbutler/releases/permalink/latest"
+RELEASE_API = ("https://gitlab.com/api/v4/projects/mymuc%2Ftuxbutler/releases"
+               "?order_by=released_at&sort=desc&per_page=1")
 NAMESPACE = "tuxbutler-release"
 PRINCIPAL = "release@istarium"
 SIGNERS = "/etc/tuxbutler/release-signers"
@@ -248,7 +250,11 @@ def latest_release(get: Callable[[str, int], bytes] = fetch) -> Release:
         data = json.loads(raw)
     except ValueError as e:
         raise UpdateError("release answer is not JSON") from e
-    return parse_release(data)
+    if not isinstance(data, list):
+        raise UpdateError("release answer is not a list")
+    if not data:
+        raise UpdateError("no release published")
+    return parse_release(data[0])
 
 
 # --- the tarball ------------------------------------------------------------------------

@@ -288,10 +288,14 @@ def test_latest_release_uses_the_fixed_source():
 
     def get(url, cap):
         asked.append((url, cap))
-        return json.dumps(_release_json()).encode()
+        return json.dumps([_release_json()]).encode()
     assert updater.latest_release(get).version == "0.2.0"
-    assert asked == [("https://gitlab.com/api/v4/projects/mymuc%2Ftuxbutler/releases/permalink/latest",
-                      updater.MAX_API)]
+    assert asked == [("https://gitlab.com/api/v4/projects/mymuc%2Ftuxbutler/releases"
+                      "?order_by=released_at&sort=desc&per_page=1", updater.MAX_API)]
+    with pytest.raises(UpdateError, match="no release"):
+        updater.latest_release(lambda u, c: b"[]")
+    with pytest.raises(UpdateError, match="not a list"):
+        updater.latest_release(lambda u, c: json.dumps(_release_json()).encode())
     with pytest.raises(UpdateError, match="not JSON"):
         updater.latest_release(lambda u, c: b"<html>")
 
@@ -472,7 +476,7 @@ def world(tmp_path, release_key):
     tar = make_tarball(tmp_path / "dl/tuxbutler-0.2.0.tar.gz", "0.2.0")
     sig = sign(key, tar)
     served = {
-        updater.RELEASE_API: json.dumps(_release_json()).encode(),
+        updater.RELEASE_API: json.dumps([_release_json()]).encode(),
         "https://gitlab.com/uploads/tuxbutler-0.2.0.tar.gz": tar.read_bytes(),
         "https://gitlab.com/uploads/tuxbutler-0.2.0.tar.gz.sig": sig.read_bytes(),
     }
