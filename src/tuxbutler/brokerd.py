@@ -50,6 +50,13 @@ async def dispatch(broker: Broker, kind: str, peer: Peer, msg: dict, emit,
             return {"type": "result", "status": "ok", "days": broker.settings.retention_days}
         if t == "retention_set":
             return {"type": "result", **broker.owner_set_retention(peer, msg.get("days"))}
+        # Recipes: only here, never on broker.sock, so the agent cannot start one.
+        if t == "recipe_plan":
+            return {"type": "result", **await broker.recipe_plan(peer, msg.get("name"),
+                                                                 msg.get("options"))}
+        if t == "recipe_run":
+            return {"type": "result", **await broker.recipe_run(
+                peer, msg.get("name"), msg.get("options"), msg.get("plan_hash"), peer_start, emit)}
     return {"type": "error", "error": f"unknown request type: {t}"}
 
 

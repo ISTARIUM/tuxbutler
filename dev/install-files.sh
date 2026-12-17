@@ -17,6 +17,8 @@ cp -r src/tuxbutler /usr/lib/tuxbutler/
 find /usr/lib/tuxbutler -name __pycache__ -prune -exec rm -rf {} +
 chown -R root:root /usr/lib/tuxbutler
 chmod -R go-w /usr/lib/tuxbutler
+# Recipes (docs/rezepte.md) ship inside the package directory: root-owned, readable by all.
+find /usr/lib/tuxbutler/tuxbutler/rezepte -type f -name '*.toml' -exec chmod 0644 {} +
 install -m 0755 bin/tuxbutler-brokerd bin/tuxbutler bin/tuxbutler-agentd bin/tuxbutler-mcp \
     bin/tuxbutler-login bin/tuxbutler-app /usr/lib/tuxbutler/bin/
 ln -sf /usr/lib/tuxbutler/bin/tuxbutler /usr/local/bin/tuxbutler

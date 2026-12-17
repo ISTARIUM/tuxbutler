@@ -141,6 +141,9 @@ tuxbutler retention                                   # how long the audit log i
 3. `tuxbutler log [n]` shows the last `n` actions (default 20), `--json` for raw entries.
 4. `tuxbutler retention 90` keeps the audit log 90 days instead of 30. Older day files are
    deleted automatically.
+5. `tuxbutler rezept` lists the shipped recipes (ready-made setups, e.g. `obs-unterricht`);
+   `tuxbutler rezept <name> --trockenlauf` shows the plan, `tuxbutler rezept <name>` runs it
+   after one approval with your password. Details: [rezepte.md](rezepte.md).
 
 ## 10. Update
 

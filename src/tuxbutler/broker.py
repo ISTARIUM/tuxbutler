@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Awaitable, Callable
 
+from . import recipes
 from .actions import (ACTIONS, CHANGE, CONFIRM, ELEVATED, NEVER, READ, Action, Param,
                       elevated_argv)
 from .audit import AuditLog
@@ -227,7 +228,8 @@ class Broker:
                  snapshotter: Snapshotter | None = None, actions: dict[str, Action] | None = None,
                  confirm_ttl: float = CONFIRM_TTL, settings: Settings | None = None,
                  max_pending: int = MAX_PENDING, authorizer: Authorizer | None = None,
-                 elevated_snapshotter: ElevatedSnapshotter | None = None):
+                 elevated_snapshotter: ElevatedSnapshotter | None = None,
+                 recipe_host: recipes.Host | None = None, recipe_dir: str = recipes.RECIPE_DIR):
         self.audit = audit
         self.policy = policy
         self.runner = runner or Runner()
@@ -241,6 +243,9 @@ class Broker:
         self.pending: dict[str, Pending] = {}
         self._change_lock = asyncio.Lock()
         self.clock = time.monotonic
+        self.recipe_host = recipe_host or recipes.Host()
+        self.recipe_dir = recipe_dir
+        self._recipe_running = False
 
     def _internal_actions(self) -> dict[str, Action]:
         # Shortening the retention deletes audit history: the agent may only ask for it.
@@ -448,3 +453,162 @@ class Broker:
         self._log(rid, peer, "audit.retention", "ok", args={"days": days}, tier=CONFIRM,
                   approver=who, exit=0)
         return {"status": "ok", "request": rid, "days": days, "output": out}
+
+    # --- recipes (approve.sock only, docs/rezepte.md) -----------------------------------
+    # The agent cannot reach approve.sock, so it can never start a recipe. One approval
+    # covers exactly the plan the owner saw (plan hash); the password is asked once.
+
+    def _recipe_plan(self, name, options) -> tuple[recipes.Recipe, dict]:
+        r = recipes.load(name, self.recipe_dir)
+        return r, recipes.plan(r, options, self.recipe_host)
+
+    async def recipe_plan(self, peer: Peer, name, options) -> dict:
+        if not self.policy.may_approve(peer):
+            return self._reject(secrets.token_hex(6), peer, "recipe.plan", "approver not allowed")
+        try:
+            _r, plan = await asyncio.to_thread(self._recipe_plan, name, options)
+        except recipes.RecipeError as e:
+            return {"status": "rejected", "error": str(e)}
+        return {"status": "ok", "plan": plan}
+
+    async def recipe_run(self, peer: Peer, name, options, plan_hash, peer_start: int | None = None,
+                         emit: Emit | None = None) -> dict:
+        rid = secrets.token_hex(6)
+        if not self.policy.may_approve(peer):
+            return self._reject(rid, peer, "recipe.run", "approver not allowed")
+        if self._recipe_running:
+            return {"status": "rejected", "request": rid, "error": "a recipe is running already"}
+        self._recipe_running = True
+        try:
+            return await self._recipe_run(rid, peer, name, options, plan_hash, peer_start, emit)
+        except Exception as e:  # never leave the owner without answer and final record
+            print(f"broker: recipe {rid}: {e!r}", file=sys.stderr)
+            self._log(rid, peer, "recipe.run", "error", reason=type(e).__name__,
+                      recipe=name if isinstance(name, str) else None)
+            return {"status": "error", "request": rid, "error": "internal error"}
+        finally:
+            self._recipe_running = False
+
+    async def _recipe_run(self, rid, peer, name, options, plan_hash, peer_start, emit) -> dict:
+        async def say(ev: dict):
+            if emit:
+                await emit({"type": "event", "request": rid, **ev})
+
+        def refuse(reason: str, **extra) -> dict:
+            self._log(rid, peer, "recipe.run", "rejected", reason=reason, **extra)
+            return {"status": "rejected", "request": rid, "error": reason}
+
+        try:
+            recipe, plan = await asyncio.to_thread(self._recipe_plan, name, options)
+        except recipes.RecipeError as e:
+            return refuse(str(e), recipe=name if isinstance(name, str) else None)
+        ids = {"recipe": recipe.name, "recipe_sha": recipe.sha256, "plan_hash": plan["plan_hash"]}
+        if plan["plan_hash"] != plan_hash:
+            return refuse("system changed, look again", **ids)
+        if plan["blocked"]:
+            return refuse("the plan has blocked steps", **ids)
+        args = {"options": {k: o["value"] for k, o in plan["options"].items()}}
+        if not plan["needs_password"]:
+            self._log(rid, peer, "recipe.run", "ok", args=args, reason="nothing open", **ids)
+            return {"status": "ok", "request": rid, "results": []}
+
+        # Same second factor as an elevated approval: polkit, pinned to this process.
+        if peer_start is None:
+            return refuse("approver process unknown", **ids)
+        who = self.policy.name_of(peer)
+        self._log(rid, peer, "recipe.run", "pending", args=args, tier=ELEVATED, **ids)
+        await say({"event": "recipe_auth"})
+        ok, detail = await asyncio.to_thread(self.authorizer.check, peer.pid, peer.uid, peer_start)
+        if not ok:
+            self._log(rid, peer, "recipe.run", "denied", args=args, tier=ELEVATED, approver=who,
+                      reason="password not confirmed", polkit=detail, **ids)
+            return {"status": "denied", "request": rid, "error": "password not confirmed"}
+        self._log(rid, peer, "recipe.run", "approved", args=args, tier=ELEVATED, approver=who,
+                  polkit=detail, **ids)
+
+        async with self._change_lock:
+            # The password wait or the lock may have taken a while: the plan must still hold.
+            try:
+                recipe, now = await asyncio.to_thread(self._recipe_plan, name, options)
+            except recipes.RecipeError as e:
+                return refuse(str(e), **ids)
+            if now["plan_hash"] != plan_hash:
+                return refuse("system changed, look again", **ids)
+            try:
+                snap = await asyncio.to_thread(self.elevated_snapshotter.take, rid)
+            except (SnapshotError, OSError) as e:
+                print(f"broker: snapshot for recipe {rid} failed: {e}", file=sys.stderr)
+                self._log(rid, peer, "recipe.run", "failed", reason="snapshot failed", **ids)
+                return {"status": "failed", "request": rid, "error": "snapshot failed"}
+            status, results = await self._recipe_steps(rid, peer, recipe, now, ids, who, snap, say)
+        self._log(rid, peer, "recipe.run", status, args=args, tier=ELEVATED, approver=who,
+                  snapshot=snap, **ids)
+        return {"status": status, "request": rid, "results": results}
+
+    async def _recipe_steps(self, rid, peer, recipe, plan, ids, who, snap, say) -> tuple[str, list]:
+        """Open root steps in recipe order, after one `apt-get update` if an apt package is
+        open. A deviation stops the run; a failed step stops it unless the recipe says
+        `bei_fehler = "weiter"` for that step. Replaced files are backed up per run."""
+        steps = {s["id"]: s for s in recipe.steps}
+        ctx = recipes.new_context(rid)
+        status, results = "ok", []
+        if recipes.needs_refresh(recipe, plan):
+            # Fresh package lists first: the plan showed packages the old lists did not know
+            # as open. A failure is reported; the package steps then decide on their own.
+            await say({"event": "recipe_step", "step": "paketlisten", "phase": "start"})
+            t0 = time.monotonic()
+            out = await asyncio.to_thread(recipes.refresh_lists, self.runner, ctx)
+            st = "ok" if out.ok else "failed"
+            self._log(rid, peer, "recipe.apt_update", st, args={"step": "paketlisten"},
+                      tier=ELEVATED, approver=who,
+                      snapshot=snap, duration_ms=int((time.monotonic() - t0) * 1000), **ids)
+            res = {"step": "paketlisten", "status": st, "output": out.output}
+            results.append(res)
+            await say({"event": "recipe_step", "phase": "end", **res})
+            if not out.ok:
+                status = "failed"
+        for entry in plan["steps"]:
+            step = steps[entry["id"]]
+            if entry["state"] == recipes.SKIPPED:
+                continue
+            if step["typ"] == "apt_quelle":
+                ctx["source_ahead"] = True
+            if entry["side"] != recipes.ROOT or entry["state"] != recipes.OPEN:
+                continue
+            action = f"recipe.{step['typ']}"
+            log_args = recipes.audit_args(step)
+            await say({"event": "recipe_step", "step": step["id"], "phase": "start"})
+            self._log(rid, peer, action, "running", args=log_args, tier=ELEVATED, approver=who,
+                      snapshot=snap, **ids)
+            t0 = time.monotonic()
+            try:
+                out = await asyncio.to_thread(recipes.run_step, step, self.recipe_host,
+                                              self.runner, recipe, ctx)
+            except (recipes.RecipeError, OSError) as e:
+                reason = str(e) if isinstance(e, recipes.RecipeError) else f"{type(e).__name__}: {e.strerror}"
+                backups = list(ctx["backups"])
+                self._log(rid, peer, action, "rejected", args=log_args, tier=ELEVATED,
+                          approver=who, reason=reason, **({"backups": backups} if backups else {}),
+                          **ids)
+                res = {"step": step["id"], "status": "stopped", "output": reason}
+                if backups:
+                    res["backups"] = backups
+                results.append(res)
+                await say({"event": "recipe_step", "phase": "end", **res})
+                return "stopped", results
+            st = "ok" if out.ok else "failed"
+            self._log(rid, peer, action, st, args=log_args, tier=ELEVATED, approver=who,
+                      duration_ms=int((time.monotonic() - t0) * 1000),
+                      **({"backups": out.backups} if out.backups else {}), **ids)
+            res = {"step": step["id"], "status": st, "output": out.output}
+            if out.handoff:
+                res["handoff"] = out.handoff
+            if out.backups:
+                res["backups"] = out.backups
+            results.append(res)
+            await say({"event": "recipe_step", "phase": "end", **res})
+            if not out.ok:
+                if step.get("bei_fehler") != recipes.CONTINUE:
+                    return "stopped", results
+                status = "failed"
+        return status, results

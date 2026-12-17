@@ -101,6 +101,8 @@ human connecting directly to the broker can approve it. The agent cannot fake an
 **Approvals are local only**: `approve.sock` is the single approval path (CLI or desktop
 notification on the machine). The Matrix bridge has no approval function; a "yes" in Matrix
 is just chat text to the agent and never reaches the broker.
+Recipes (`recipe_plan`, `recipe_run`) exist on `approve.sock` only, so the agent can never
+start one; see [rezepte.md](rezepte.md).
 
 Protocol on all sockets: newline-delimited JSON, one request with `id`, `type`, payload;
 responses and streamed events carry the same `id`. Versioned via a `hello` message.

@@ -43,6 +43,9 @@ class FakeSystem:
         self.installed = {"vlc", "gimp", "libaudit1", "auditd"}
         self.removal = {}  # package -> extra packages apt would remove with it
         self.autoremove = ["linux-image-6.8.0-1-generic"]
+        self.flatpaks = set()  # installed system-wide flatpak apps
+        self.remotes = {"flathub": "https://dl.flathub.org/repo/"}  # flatpak remote -> URL
+        self.lspci = ""
         self.queries = []
 
     def __call__(self, argv):
@@ -63,6 +66,12 @@ class FakeSystem:
                 gone += [x for n in gone for x in self.removal.get(n, [])]
             tag = "Purg" if verb == "purge" else "Remv"
             return "".join(f"{tag} {p} [1.0]\n" for p in gone)
+        if argv[:2] == ["flatpak", "list"]:
+            return "".join(f"{a}\n" for a in sorted(self.flatpaks))
+        if argv[:2] == ["flatpak", "remotes"]:
+            return "".join(f"{r}\t{u}\n" for r, u in sorted(self.remotes.items()))
+        if argv == ["lspci"]:
+            return self.lspci
         return ""
 
 

@@ -3,9 +3,9 @@
 An AI agent that administers a Linux desktop for people without Linux knowledge
 (installs, settings, maintenance) without access to their personal data.
 
-> **Alpha (0.1.0a3).** Broker, isolation and terminal chat with the agent (needs a Claude
-> subscription). Desktop app, butler for your account settings and the extended approval are
-> built but not yet tested on real hardware. Snapshots, installer and Matrix chat follow.
+> **Alpha (0.1.0a4).** Broker, isolation and terminal chat with the agent (needs a Claude
+> subscription). Desktop app, butler for your account settings, the extended approval and
+> recipes are built but not yet tested on real hardware. Snapshots, installer and Matrix chat follow.
 > Not ready for everyday use; only install it on a machine you can afford to reset.
 
 ## Why tuxbutler
@@ -38,6 +38,10 @@ printer service keep failing?". The agent picks from a fixed set of actions:
 6. **Extended approval (new):** a command outside the whitelist, only after a click and your
    password, run in a cage without access to homes, disks and firmware, with a backup of `/etc`
    before.
+7. **Recipes (new):** shipped, step-by-step setups for a whole task (first one: recording a
+   lesson with OBS). You start them yourself with `tuxbutler rezept`, see every step and every
+   file first, and approve once with your password. No AI involved. See
+   [docs/rezepte.md](docs/rezepte.md).
 
 The agent answers in your language and explains what it did. It refuses anything that would
 touch your files, other partitions or the boot setup.
@@ -106,7 +110,9 @@ The agent can tell you about a new version and ask to install it; you approve it
 4. `tuxbutler log` shows the last actions, `tuxbutler retention 90` keeps the audit log
    90 days instead of 30.
 5. `tuxbutler undo` reverts the last change in your account, `tuxbutler butler-log` lists them.
-6. Copy and paste in the terminal: Ctrl+Shift+C and Ctrl+Shift+V.
+6. `tuxbutler rezept` lists the recipes; `tuxbutler rezept <name> --trockenlauf` shows what one
+   would do without changing anything, `tuxbutler rezept <name>` runs it after one approval.
+7. Copy and paste in the terminal: Ctrl+Shift+C and Ctrl+Shift+V.
 
 ## Uninstalling
 

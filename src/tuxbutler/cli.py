@@ -118,6 +118,191 @@ def cmd_butler_log(b, a) -> int:
     return 0
 
 
+# --- recipes (docs/rezepte.md). Recipes are German, so their output is German too. -------
+
+_STATE_DE = {"done": "erledigt", "open": "offen", "skipped": "entfällt", "blocked": "BLOCKIERT",
+             "info": "info", "owner": "du"}
+_YES = ("y", "yes", "j", "ja")
+
+
+def _indent(text: str, prefix: str = "      | ") -> str:
+    return "\n".join(prefix + line for line in text.rstrip("\n").split("\n"))
+
+
+def _effect_lines(s: dict) -> list[str]:
+    e = s.get("effect") or {}
+    t = s["typ"]
+    if t == "paket":
+        return [f"      {e['source']}: {e['name']} ({e['from']})"]
+    if t == "apt_quelle":
+        lines = [f"      Schlüssel: {e['key_url']}",
+                 f"      Fingerabdruck: {e['fingerprint']}",
+                 f"      Schlüsselbund: {e['keyring']}",
+                 f"      Quelle {e['sources_file']}:", _indent(e["content"]),
+                 f"      Vorrang {e['pref_file']}:", _indent(e["pref_content"])]
+        lines += [f"      entfernt {p} (alte Form derselben Quelle)" for p in e.get("removes", [])]
+        return lines
+    if t == "flatpak_quelle":
+        return [f"      Flatpak-Quelle {e['remote']} (systemweit): {e['repo_url']}",
+                f"      Schlüssel aus: {e['repo_file_url']}",
+                f"      Fingerabdruck: {e['fingerprint']}"]
+    if t == "datei":
+        return [f"      Datei {e['path']} (Rechte {e['mode']}, Eigentümer root), Inhalt:",
+                _indent(e["content"])]
+    if t == "modul":
+        check = f", danach prüfen: {e['check_path']}" if e.get("check_path") else ""
+        return [f"      modprobe {e['module']}{check}"]
+    if t == "nutzer":
+        return [f"      in deinem Konto, als du: {e['app']} in den Autostart (fragt vorher)"]
+    return []
+
+
+def _owner_state(butler, s: dict) -> tuple[bool, str]:
+    """(can run, text) for an owner step, decided by the butler's own checks."""
+    from .butler import Rejected
+    try:
+        req = butler.classify("user.autostart_add", {"app": s["effect"]["app"]})
+    except Rejected as e:
+        return False, str(e)
+    return True, req.summary
+
+
+def _print_plan(p: dict, butler) -> None:
+    print(f"Rezept: {p['title']} ({p['name']})")
+    if p["description"]:
+        print(p["description"])
+    if p["options"]:
+        print("\nOptionen (ändern mit --option name=wert):")
+        for k, o in p["options"].items():
+            print(f"  {k} = {o['value']}   ({o['frage']}; möglich: {', '.join(o['werte'])})")
+    inv = p.get("inventory")
+    if inv:
+        print("\nBestandsaufnahme:")
+        for line in inv["lines"]:
+            print(f"  {line}")
+        print(f"  Sitzung: {os.environ.get('XDG_SESSION_TYPE') or 'unbekannt'}")
+        for w in inv["warnings"]:
+            print(f"  Achtung: {w}")
+    print("\nSchritte:")
+    n = 0
+    for s in p["steps"]:
+        if s["typ"] in ("pruefen", "hinweis"):
+            continue
+        n += 1
+        state = s["state"]
+        print(f"  {n:2}. [{_STATE_DE.get(state, state)}] {s['titel']}")
+        if state == "skipped":
+            continue
+        if state == "owner":
+            ok, text = _owner_state(butler, s)
+            print("      fragt dich nach dem Lauf" if ok else
+                  f"      jetzt nicht möglich ({text}); nach dem Lauf wird nochmal geprüft")
+            continue
+        if s.get("note"):
+            print(f"      Hinweis: {s['note']}")
+        if state in ("open", "blocked"):
+            for line in _effect_lines(s):
+                print(line)
+
+
+def _print_event(ev: dict) -> None:
+    if ev.get("event") == "recipe_auth":
+        print("Das System fragt jetzt nach deinem Passwort ...")
+    elif ev.get("event") == "recipe_step":
+        if ev.get("phase") == "start":
+            print(f"> {ev['step']} ...", flush=True)
+        else:
+            label = {"ok": "fertig", "failed": "FEHLGESCHLAGEN", "stopped": "ANGEHALTEN"}
+            print(f"  {ev['step']}: {label.get(ev.get('status'), ev.get('status'))}")
+            if ev.get("status") != "ok" and ev.get("output"):
+                print(_indent(ev["output"][-1500:], "    "))
+            for b in ev.get("backups") or ():
+                print(f"    alte Fassung gesichert: {b}")
+            if ev.get("handoff"):
+                print("\n  Das machst du selbst:\n" + _indent(ev["handoff"], "    ") + "\n")
+
+
+def _owner_steps(butler, p: dict) -> None:
+    for s in p["steps"]:
+        if s["state"] != "owner":
+            continue
+        ok, text = _owner_state(butler, s)
+        if not ok:
+            print(f"{s['titel']}: entfällt ({text})")
+            continue
+        if input(f"{text}? [j/N] ").strip().lower() not in _YES:
+            print("Nicht gemacht.")
+            continue
+        req = butler.classify("user.autostart_add", {"app": s["effect"]["app"]})
+        res = butler.run(req)
+        print(res.get("output") or f"Fehler: {res.get('error')}")
+
+
+def cmd_recipe(a) -> int:
+    from . import recipes
+    if a.name is None:
+        items = recipes.available()
+        if not items:
+            print("Keine Rezepte installiert.")
+        for name, title in items:
+            print(f"{name:24} {title}")
+        return 0
+    options = {}
+    for item in a.option or []:
+        key, sep, val = item.partition("=")
+        if not sep:
+            print(f"--option erwartet name=wert, nicht: {item}", file=sys.stderr)
+            return 2
+        options[key.strip()] = val.strip()
+    from .butler import Butler
+    butler = Butler()
+    with _connect(a.socket) as c:
+        res = c.request("recipe_plan", name=a.name, options=options)
+        if _failed(res):
+            return 1
+        p = res["plan"]
+        _print_plan(p, butler)
+        if a.trockenlauf:
+            if p["hints"]:
+                print("\nAm Ende bekommst du diese Hinweise:")
+            for h in p["hints"]:
+                print(_indent(h, "  "))
+            if p["blocked"]:
+                print("\nBlockierte Schritte: das Rezept würde so nicht laufen. "
+                      "Trockenlauf: nichts geändert.")
+                return 1
+            print("\nTrockenlauf: nichts geändert.")
+            return 0
+        if p["blocked"]:
+            print("\nBlockierte Schritte: das Rezept läuft so nicht. Nichts geändert.")
+            return 1
+        status = "ok"
+        if p["needs_password"]:
+            q = "\nDiese Schritte ausführen? Danach fragt das System einmal nach deinem Passwort. [j/N] "
+            if input(q).strip().lower() not in _YES:
+                print("Nicht ausgeführt.")
+                return 1
+            res = c.request("recipe_run", on_event=_print_event, name=a.name, options=options,
+                            plan_hash=p["plan_hash"])
+            status = res.get("status")
+            if status not in ("ok", "failed"):
+                print(f"Nicht ausgeführt: {res.get('error') or status}" if status != "stopped"
+                      else "Angehalten: die übrigen Schritte laufen nicht. Nochmal starten "
+                           "setzt beim offenen Schritt fort.")
+                return 1
+        else:
+            print("\nAlle Schritte mit Systemrechten sind schon erledigt.")
+    _owner_steps(butler, p)
+    if p["hints"]:
+        print()
+        for h in p["hints"]:
+            print(h)
+    if status == "failed":
+        print("\nNicht alles hat geklappt (siehe oben). Nochmal starten setzt dort fort.")
+        return 1
+    return 0
+
+
 def _is_root() -> bool:
     return os.geteuid() == 0
 
@@ -207,7 +392,15 @@ def main(argv=None) -> int:
                       help="timer mode: does nothing unless 'tuxbutler autoupdate on'")
     p = sub.add_parser("autoupdate", help="daily automatic updates: on, off or status")
     p.add_argument("state", nargs="?", choices=("on", "off", "status"), default="status")
+    p = sub.add_parser("rezept", help="list the shipped recipes, or run one (asks once)")
+    p.add_argument("name", nargs="?")
+    p.add_argument("--option", action="append", metavar="NAME=WERT",
+                   help="choose one of the recipe's listed values")
+    p.add_argument("--trockenlauf", action="store_true",
+                   help="only show the plan and the checks; change nothing")
     a = ap.parse_args(argv)
+    if a.cmd == "rezept":
+        return cmd_recipe(a)
     if a.cmd == "update":
         return cmd_update(a)
     if a.cmd == "autoupdate":
