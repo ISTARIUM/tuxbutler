@@ -1,14 +1,14 @@
 # Recipes ("Rezepte")
 
-A recipe is a ready-made setup for a whole task, for example "prepare this computer for
-recording a lesson with OBS". It is a structured file that ships with tuxbutler, not a text
+A recipe is a ready-made setup for a whole task, for example "install OBS Studio with
+its virtual camera". It is a structured file that ships with tuxbutler, not a text
 for the agent. `tuxbutler rezept <name>` runs it deterministically: no AI model is involved,
 and the owner, not tuxbutler, makes every choice.
 
 ```
 tuxbutler rezept                                   # list the shipped recipes
-tuxbutler rezept obs-unterricht --trockenlauf      # show plan and checks, change nothing
-tuxbutler rezept obs-unterricht --option edge=flathub
+tuxbutler rezept obs-studio --trockenlauf          # show plan and checks, change nothing
+tuxbutler rezept obs-studio --option edge=flathub
 ```
 
 ## 1. Where recipes come from
@@ -29,7 +29,7 @@ titel = "Short title"
 beschreibung = "What the recipe sets up, in plain words."
 
 [optionen.edge]                       # owner's choices: a fixed list, one default
-frage = "Microsoft Edge for Teams"
+frage = "Install Microsoft Edge"
 werte = ["apt-microsoft", "flathub", "nein"]
 standard = "apt-microsoft"
 

@@ -294,7 +294,7 @@ def read(host, p):
 
 def test_every_shipped_recipe_loads_and_keeps_the_hard_rules():
     names = [n for n, _ in recipes.available()]
-    assert "obs-unterricht" in names
+    assert "obs-studio" in names
     for name in names:
         r = recipes.load(name)
         assert r.steps
@@ -318,7 +318,7 @@ def test_every_root_step_type_has_a_done_check_and_a_runner():
 
 
 def test_obs_recipe_matches_the_decided_layout():
-    r = recipes.load("obs-unterricht")
+    r = recipes.load("obs-studio")
     assert [x["id"] for x in r.steps][:4] == ["bestand", "flatpak", "flathub", "obs"]
     fh = r.steps[2]
     assert fh["typ"] == "flatpak_quelle" and fh["repo_url"] == "https://dl.flathub.org/repo/"
@@ -945,7 +945,7 @@ def _cli(monkeypatch, client, *argv, answers=()):
 
 def test_cli_lists_recipes(capsys):
     assert cli.main(["rezept"]) == 0
-    assert "obs-unterricht" in capsys.readouterr().out
+    assert "obs-studio" in capsys.readouterr().out
 
 
 def test_cli_dry_run_shows_the_card_and_changes_nothing(monkeypatch, capsys, cli_plan):

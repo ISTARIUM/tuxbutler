@@ -38,8 +38,7 @@ printer service keep failing?". The agent picks from a fixed set of actions:
 6. **Extended approval (new):** a command outside the whitelist, only after a click and your
    password, run in a cage without access to homes, disks and firmware, with a backup of `/etc`
    before.
-7. **Recipes (new):** shipped, step-by-step setups for a whole task (first one: recording a
-   lesson with OBS). You start them yourself with `tuxbutler rezept`, see every step and every
+7. **Recipes (new):** shipped, step-by-step setups for a whole task (first one: OBS Studio). You start them yourself with `tuxbutler rezept`, see every step and every
    file first, and approve once with your password. No AI involved. See
    [docs/rezepte.md](docs/rezepte.md).
 
