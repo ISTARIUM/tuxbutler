@@ -25,6 +25,9 @@ ln -sf /usr/lib/tuxbutler/bin/tuxbutler /usr/local/bin/tuxbutler
 ln -sf /usr/lib/tuxbutler/bin/tuxbutler-login /usr/local/bin/tuxbutler-login
 ln -sf /usr/lib/tuxbutler/bin/tuxbutler-app /usr/local/bin/tuxbutler-app
 install -m 0644 packaging/desktop/eu.istarium.tuxbutler.desktop /usr/share/applications/
+install -D -m 0644 packaging/icons/eu.istarium.tuxbutler.svg \
+    /usr/share/icons/hicolor/scalable/apps/eu.istarium.tuxbutler.svg
+gtk-update-icon-cache -q -t /usr/share/icons/hicolor 2>/dev/null || true
 
 install -m 0644 packaging/systemd/tuxbutler-brokerd.service packaging/systemd/tuxbutler-agentd.service \
     packaging/systemd/tuxbutler-agentd.socket \

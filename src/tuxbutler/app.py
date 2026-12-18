@@ -571,7 +571,7 @@ class App(Adw.Application):
 
     def show_about(self):
         about = Adw.AboutDialog(application_name="tuxbutler", version=__version__,
-                                application_icon="utilities-terminal",
+                                application_icon=APP_ID,
                                 comments="Your computer's administrator, without access to your data.",
                                 website="https://istarium.eu",
                                 license_type=Gtk.License.CUSTOM,

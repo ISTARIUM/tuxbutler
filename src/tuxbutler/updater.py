@@ -84,6 +84,7 @@ MANAGED = (
     "etc/audit/rules.d/tuxbutler*.rules",
     "usr/share/polkit-1/actions/eu.istarium.tuxbutler.*",
     "usr/share/applications/eu.istarium.tuxbutler*.desktop",
+    "usr/share/icons/hicolor/scalable/apps/eu.istarium.tuxbutler.svg",
     "usr/local/bin/tuxbutler*",
     "etc/tuxbutler/release-signers",
 )

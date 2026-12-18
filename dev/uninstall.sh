@@ -44,6 +44,7 @@ fi
 rm -rf /run/tuxbutler /run/tuxbutler-test /var/lib/tuxbutler-broker
 rm -f /usr/local/bin/tuxbutler /usr/local/bin/tuxbutler-login /usr/local/bin/tuxbutler-app
 rm -f /usr/share/applications/eu.istarium.tuxbutler.desktop
+rm -f /usr/share/icons/hicolor/scalable/apps/eu.istarium.tuxbutler.svg
 rm -rf /usr/lib/tuxbutler
 
 id tuxbutler >/dev/null 2>&1 && userdel tuxbutler
