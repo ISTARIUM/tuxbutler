@@ -26,6 +26,9 @@ CHAT_SOCK = "/run/tuxbutler/chat.sock"
 APPROVE_SOCK = "/run/tuxbutler/approve.sock"
 # Elevated approval: the broker's polkit check may take 120 s (the owner types a password).
 PASSWORD_WAIT = 150
+# Bare words too: people type "exit", the agent cannot close the chat and would only
+# answer with a hint (round 4: it suggested "/exit or Ctrl-C twice").
+EXIT_WORDS = {"/exit", "/quit", "exit", "quit"}
 NO_PROMPT = "no password prompt available: run this from the desktop session"
 
 
@@ -83,8 +86,9 @@ def resolve(answer, stop: threading.Event | None = None, tick: float = 0.2):
 
 
 def should_notify(kind: str, window_active: bool) -> bool:
-    """Desktop notification: only for what needs the owner, and only if they are elsewhere."""
-    return not window_active and kind in ("approval", "turn_done")
+    """Desktop notification: an approval always (a card can sit below the visible part of
+    the chat), an answer only when the owner is elsewhere."""
+    return kind == "approval" or (not window_active and kind == "turn_done")
 
 
 def broker_prompt(p: dict) -> Prompt:

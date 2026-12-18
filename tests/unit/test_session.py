@@ -2,6 +2,7 @@
 plus the app's pure display helpers. Sockets are small scripted fakes in threads; the
 stop test runs against the real agentd with a fake backend."""
 
+import re
 import json
 import os
 import socket
@@ -460,7 +461,8 @@ def test_audit_tail_for_the_change_log(socks):
 def test_notification_only_when_needed_and_away():
     assert should_notify("approval", window_active=False)
     assert should_notify("turn_done", window_active=False)
-    assert not should_notify("approval", window_active=True)
+    assert should_notify("approval", window_active=True)  # a card can sit out of view
+    assert not should_notify("turn_done", window_active=True)
     assert not should_notify("text", window_active=False)
 
 
@@ -508,6 +510,22 @@ def test_terminal_strips_controls_from_agent_text_and_diffs(monkeypatch, capsys)
     # Agent text is stripped; approvals show every hidden character as a mark instead.
     assert "hi[1A[2Kthere" in out and "+a<U+001B>[1A\n-b<U+009B>" in out
     assert "Change<U+001B>[2J it" in out
+
+
+def test_terminal_ctrl_d_at_question_is_a_clear_no(monkeypatch, capsys):
+    # Raised on, the request was already marked as asked and hung until it expired.
+    from tuxbutler import chat
+
+    def eof(p=""):
+        raise EOFError
+    monkeypatch.setattr("builtins.input", eof)
+    assert chat.TERMINAL.ask(Prompt("broker", "Install", args="gimp")) is False
+    assert re.search(r"· \d\d:\d\d:\d\d", capsys.readouterr().out)  # when it was asked
+
+
+def test_exit_words_shared_by_terminal_and_app():
+    from tuxbutler import chat, session
+    assert chat.EXIT_WORDS is session.EXIT_WORDS and "exit" in session.EXIT_WORDS
 
 
 # --- hidden characters in approvals ---------------------------------------------------------

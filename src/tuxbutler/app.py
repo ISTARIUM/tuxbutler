@@ -12,6 +12,7 @@ from __future__ import annotations
 import os
 import sys
 import threading
+import time
 from concurrent.futures import Future
 
 import gi
@@ -23,7 +24,7 @@ from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango  # noqa: E402
 from . import __version__  # noqa: E402
 from .display import (audit_line, butler_line, check_link, link_markup, plain_text,  # noqa: E402
                       reveal, strip_controls)
-from .session import (APPROVE_SOCK, CHAT_SOCK, UI, Prompt, Session, Unavailable,  # noqa: E402
+from .session import (APPROVE_SOCK, CHAT_SOCK, EXIT_WORDS, UI, Prompt, Session, Unavailable,  # noqa: E402
                       set_result, should_notify)
 
 APP_ID = "eu.istarium.tuxbutler"
@@ -133,6 +134,8 @@ class Card(Gtk.Box):
         else:
             heading = "Approval needed"
         self.append(_label(heading, "heading"))
+        # When it appeared: next to "pending" in the log, slow agent vs. unseen question.
+        self.append(_label(f"asked at {time.strftime('%H:%M:%S')}", "dim-label", "caption"))
         if elevated:
             # Verbatim, wrapped and never cut short.
             n = prompt.command.count("\n") + 1
@@ -389,6 +392,9 @@ class Window(Adw.ApplicationWindow):
         if not text or self.busy:
             return
         buf.set_text("")
+        if text.lower() in EXIT_WORDS:
+            self.close()
+            return
         self.add_user(text)
         self.set_busy(True)
         _background(self._run_turn, text)

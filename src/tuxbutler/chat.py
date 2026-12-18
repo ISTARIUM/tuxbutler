@@ -13,11 +13,12 @@ from __future__ import annotations
 import re
 import sys
 import threading
+import time
 
 from . import session
 from .butler import Butler
 from .display import plain_text, reveal, strip_controls, tool_line
-from .session import APPROVE_SOCK, CHAT_SOCK, PASSWORD_WAIT, Prompt, Session, Unavailable  # noqa: F401
+from .session import APPROVE_SOCK, CHAT_SOCK, EXIT_WORDS, PASSWORD_WAIT, Prompt, Session, Unavailable  # noqa: F401
 
 DIM, BOLD, RESET = ("\033[2m", "\033[1m", "\033[0m") if sys.stdout.isatty() else ("", "", "")
 _ANSI = re.compile(r"\033\[[0-9;]*m")
@@ -30,8 +31,6 @@ def rl_prompt(text: str) -> str:
 
 
 HELP = "Type your message. /new starts a new conversation, /exit or Ctrl-D quits."
-# Bare words too: people type "exit" and the agent cannot close the chat for them.
-EXIT_WORDS = {"/exit", "/quit", "exit", "quit"}
 YES = ("y", "yes", "j", "ja")
 # One question on the terminal at a time: broker approvals and butler approvals.
 ASK = threading.Lock()
@@ -86,6 +85,9 @@ class Terminal(session.UI):
     def ask(self, prompt: Prompt) -> bool:
         # Approvals show everything (reveal): tabs, zero-width and bidi characters as marks.
         with ASK:
+            # Local time the question appeared: next to the "pending" entry in the log it tells
+            # a slow agent from a question that sat unseen.
+            print(f"\n{DIM}  · {time.strftime('%H:%M:%S')}{RESET}", end="")
             if prompt.kind == "elevated":
                 print(elevated_block({"args": {"command": prompt.command}, "reason": prompt.reason}))
             elif prompt.kind == "butler":
@@ -99,6 +101,11 @@ class Terminal(session.UI):
             except KeyboardInterrupt:
                 print()  # the cursor sits after the question; the session denies it
                 raise
+            except EOFError:
+                # Ctrl-D at the question: a clear no. Raised on, the request was already
+                # marked as asked and would hang until it expires.
+                print()
+                return False
         return answer in YES
 
     def decided(self, prompt, result, warning=""):
