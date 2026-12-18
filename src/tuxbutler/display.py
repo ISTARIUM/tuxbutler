@@ -212,11 +212,11 @@ def load_font_scale(path: str | None = None) -> int:
                                                                             FONT_SCALE_DEFAULT))
 
 
-def save_font_scale(scale: int, path: str | None = None) -> None:
+def _save_app_setting(key: str, value, path: str | None = None) -> None:
     """Kept with the app's other settings; atomic, owner-only. Raises OSError."""
     path = path or app_config_path()
     data = _read_app_config(path)
-    data["font_scale"] = clamp_font_scale(scale)
+    data[key] = value
     d = os.path.dirname(path)
     os.makedirs(d, mode=0o700, exist_ok=True)
     tmp = f"{path}.{os.getpid()}.tmp"
@@ -225,6 +225,119 @@ def save_font_scale(scale: int, path: str | None = None) -> None:
         json.dump(data, f, sort_keys=True)
         f.write("\n")
     os.replace(tmp, path)
+
+
+def save_font_scale(scale: int, path: str | None = None) -> None:
+    _save_app_setting("font_scale", clamp_font_scale(scale), path)
+
+
+# --- desktop app: send key (owner's config) -----------------------------------------------
+SEND_ENTER, SEND_CTRL_ENTER = "enter", "ctrl_enter"
+
+
+def load_send_key(path: str | None = None) -> str:
+    """"enter" (default): Enter sends, Shift+Enter new line. "ctrl_enter": Ctrl+Enter
+    sends, Enter new line."""
+    value = _read_app_config(path or app_config_path()).get("send_key")
+    return SEND_CTRL_ENTER if value == SEND_CTRL_ENTER else SEND_ENTER
+
+
+def save_send_key(mode: str, path: str | None = None) -> None:
+    _save_app_setting("send_key", SEND_CTRL_ENTER if mode == SEND_CTRL_ENTER else SEND_ENTER, path)
+
+
+def sends_on_enter(mode: str, ctrl: bool, shift: bool) -> bool:
+    """For a Return/Enter key press: send (True) or leave it to the text field (new line)."""
+    if mode == SEND_CTRL_ENTER:
+        return ctrl and not shift
+    return not shift
+
+
+def send_hint(mode: str) -> str:
+    if mode == SEND_CTRL_ENTER:
+        return "Type your message. Ctrl+Enter sends, Enter starts a new line."
+    return "Type your message. Enter sends, Shift+Enter starts a new line."
+
+
+# --- desktop app: chat history across restarts ----------------------------------------------
+# The visible chat, one JSON line per entry, in the owner's state dir (0600). The agent
+# never sees this file; "New conversation" (button or /new) empties it.
+HISTORY_KINDS = ("user", "agent", "tool", "error", "card")
+HISTORY_KEEP = 1000  # entries restored; older ones are dropped when the file is trimmed
+HISTORY_MAX_TEXT = 64 * 1024
+HISTORY_MAX_READ = 8 * 1024 * 1024
+
+
+def history_path(env=os.environ) -> str:
+    """~/.local/state/tuxbutler/chat-history.jsonl (XDG_STATE_HOME if absolute)."""
+    base = env.get("XDG_STATE_HOME", "")
+    base = base if base.startswith("/") else os.path.join(os.path.expanduser("~"), ".local", "state")
+    return os.path.join(base, "tuxbutler", "chat-history.jsonl")
+
+
+def _history_entry(kind, text) -> dict | None:
+    if kind not in HISTORY_KINDS or not isinstance(text, str):
+        return None
+    return {"kind": kind, "text": strip_controls(text[:HISTORY_MAX_TEXT])}
+
+
+def load_history(path: str | None = None) -> list[dict]:
+    """The last HISTORY_KEEP entries, sanitised again (the file is plain text in the home);
+    unreadable lines are skipped, a missing file is an empty chat."""
+    path = path or history_path()
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        return []
+    with open(fd, "rb") as f:
+        size = os.fstat(f.fileno()).st_size
+        if size > HISTORY_MAX_READ:
+            f.seek(size - HISTORY_MAX_READ)
+            f.readline()  # a cut line
+        raw = f.read(HISTORY_MAX_READ)
+    out = []
+    for line in raw.decode("utf-8", errors="replace").splitlines():
+        try:
+            data = json.loads(line)
+        except ValueError:
+            continue
+        entry = _history_entry(data.get("kind"), data.get("text")) if isinstance(data, dict) else None
+        if entry is not None:
+            out.append(entry)
+    return out[-HISTORY_KEEP:]
+
+
+def append_history(kind: str, text: str, path: str | None = None) -> None:
+    """One entry at the end; owner-only. Raises OSError."""
+    entry = _history_entry(kind, text)
+    if entry is None:
+        return
+    path = path or history_path()
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+    with open(fd, "w", encoding="utf-8") as f:
+        f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+
+def trim_history(entries: list[dict], path: str | None = None) -> None:
+    """Rewrite the file with just these entries (at start, so it does not grow without end).
+    Atomic, owner-only. Raises OSError."""
+    path = path or history_path()
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    tmp = f"{path}.{os.getpid()}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    with open(fd, "w", encoding="utf-8") as f:
+        for e in entries:
+            f.write(json.dumps(e, ensure_ascii=False) + "\n")
+    os.replace(tmp, path)
+
+
+def clear_history(path: str | None = None) -> None:
+    """Raises OSError except for a file that is not there."""
+    try:
+        os.unlink(path or history_path())
+    except FileNotFoundError:
+        pass
 
 
 def font_css(scale: int) -> str:

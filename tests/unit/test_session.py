@@ -793,6 +793,67 @@ def test_font_config_default_location(monkeypatch, tmp_path):
     assert d.app_config_path({"XDG_CONFIG_HOME": "relative"}) == str(tmp_path / ".config/tuxbutler/app.json")
 
 
+def test_send_key_setting(tmp_path, monkeypatch):
+    from tuxbutler import display as d
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    assert d.load_send_key() == d.SEND_ENTER  # default
+    d.save_font_scale(120)
+    d.save_send_key(d.SEND_CTRL_ENTER)
+    assert d.load_send_key() == d.SEND_CTRL_ENTER and d.load_font_scale() == 120  # side by side
+    d.save_send_key("anything")
+    assert d.load_send_key() == d.SEND_ENTER
+    # Enter mode: Enter and Ctrl+Enter send, Shift+Enter is a new line
+    assert d.sends_on_enter(d.SEND_ENTER, False, False) and d.sends_on_enter(d.SEND_ENTER, True, False)
+    assert not d.sends_on_enter(d.SEND_ENTER, False, True)
+    # Ctrl+Enter mode: only Ctrl+Enter sends
+    assert d.sends_on_enter(d.SEND_CTRL_ENTER, True, False)
+    assert not d.sends_on_enter(d.SEND_CTRL_ENTER, False, False)
+    assert not d.sends_on_enter(d.SEND_CTRL_ENTER, False, True)
+    assert "Ctrl+Enter sends" in d.send_hint(d.SEND_CTRL_ENTER)
+    assert "Enter sends" in d.send_hint(d.SEND_ENTER)
+
+
+def test_chat_history_survives_and_is_cleared(tmp_path, monkeypatch):
+    from tuxbutler import display as d
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    path = d.history_path()
+    assert path == str(tmp_path / "state/tuxbutler/chat-history.jsonl")
+    assert d.load_history() == []
+    d.append_history("user", "Install OBS please")
+    d.append_history("agent", "Done.\nSee `obs`.\x1b[2J")
+    d.append_history("note", "not kept")  # unknown kind
+    assert os.stat(path).st_mode & 0o777 == 0o600
+    assert os.stat(os.path.dirname(path)).st_mode & 0o777 == 0o700
+    with open(path, "a") as f:
+        f.write('broken\n{"kind": "card", "text": "Approval: x \\u001b → Allowed."}\n[1]\n')
+    assert d.load_history() == [{"kind": "user", "text": "Install OBS please"},
+                                {"kind": "agent", "text": "Done.\nSee `obs`.[2J"},
+                                {"kind": "card", "text": "Approval: x  → Allowed."}]
+    d.clear_history()
+    assert d.load_history() == [] and not os.path.exists(path)
+    d.clear_history()  # nothing there: fine
+
+
+def test_chat_history_keeps_the_newest(tmp_path, monkeypatch):
+    from tuxbutler import display as d
+    monkeypatch.setattr(d, "HISTORY_KEEP", 5)
+    path = str(tmp_path / "h.jsonl")
+    for i in range(12):
+        d.append_history("user", f"m{i}", path)
+    entries = d.load_history(path)
+    assert [e["text"] for e in entries] == [f"m{i}" for i in range(7, 12)]
+    d.trim_history(entries, path)
+    assert open(path).read().count("\n") == 5 and d.load_history(path) == entries
+
+
+def test_app_new_conversation_clears_saved_history():
+    import pathlib
+    src = (pathlib.Path(__file__).parents[2] / "src/tuxbutler/app.py").read_text()
+    cleared = src.split("def _cleared(self)")[1].split("\n    def ")[0]
+    assert "clear_history()" in cleared
+    assert 'if text == "/new":' in src and "self.new_conversation()" in src.split('if text == "/new":')[1][:80]
+
+
 def test_app_stats_are_off_unless_asked_for(tmp_path):
     from tuxbutler import display as d
     assert not d.stats_enabled({}) and not d.stats_enabled({d.STATS_ENV: "0"})

@@ -23,8 +23,11 @@ from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango  # noqa: E402
 
 from . import __version__  # noqa: E402
 from .display import (STATS_EVERY, STATS_SECONDS, audit_line, butler_line, check_link,  # noqa: E402
-                      font_css, link_markup, load_font_scale, next_font_scale, plain_text, reveal,
-                      rss_bytes, save_font_scale, stats_enabled, stats_line, strip_controls)
+                      HISTORY_KEEP, SEND_CTRL_ENTER, SEND_ENTER, append_history, clear_history,
+                      font_css, link_markup, load_font_scale, load_history, load_send_key,
+                      next_font_scale, plain_text, reveal, rss_bytes, save_font_scale, save_send_key,
+                      send_hint, sends_on_enter, stats_enabled, stats_line, strip_controls,
+                      trim_history)
 from .session import (APPROVE_SOCK, CHAT_SOCK, EXIT_WORDS, UI, Prompt, Session, Unavailable,  # noqa: E402
                       card_failed, set_result, should_notify)
 
@@ -99,7 +102,7 @@ class Bridge(UI):
         _idle(self.win.add_agent_text, strip_controls(text))
 
     def tool(self, line):
-        _idle(self.win.add_dim, f"· {strip_controls(line)}")
+        _idle(self.win.add_tool, f"· {strip_controls(line)}")
 
     def error(self, text):
         _idle(self.win.add_error, strip_controls(text))
@@ -232,6 +235,9 @@ class Window(Adw.ApplicationWindow):
         text_size.append("Smaller text", "win.zoom-out")
         text_size.append("Normal text size", "win.zoom-reset")
         menu.append_section(None, text_size)
+        keys_menu = Gio.Menu()
+        keys_menu.append("Ctrl+Enter sends", "win.ctrl-enter-sends")
+        menu.append_section(None, keys_menu)
         menu.append("About tuxbutler", "app.about")
         header.pack_end(Gtk.MenuButton(icon_name="open-menu-symbolic", menu_model=menu,
                                        tooltip_text="Menu"))
@@ -243,6 +249,12 @@ class Window(Adw.ApplicationWindow):
             act = Gio.SimpleAction.new(name, None)
             act.connect("activate", lambda *_, f=fn: f())
             self.add_action(act)
+        # Send key: Enter (default) or Ctrl+Enter, from the same app.json.
+        self.send_key = load_send_key()
+        act = Gio.SimpleAction.new_stateful("ctrl-enter-sends", None,
+                                            GLib.Variant.new_boolean(self.send_key == SEND_CTRL_ENTER))
+        act.connect("change-state", self._on_send_key)
+        self.add_action(act)
         # Text size: the owner's choice from ~/.config/tuxbutler/app.json, all of the window.
         self.add_css_class("tb-window")
         self.font_scale = load_font_scale()
@@ -288,8 +300,7 @@ class Window(Adw.ApplicationWindow):
                                  hscrollbar_policy=Gtk.PolicyType.NEVER, hexpand=True)
         box.set_child(self.input)
         box.add_css_class("card")
-        self.send_btn = Gtk.Button(icon_name="go-up-symbolic", tooltip_text="Send (Enter)",
-                                   valign=Gtk.Align.END)
+        self.send_btn = Gtk.Button(icon_name="go-up-symbolic", valign=Gtk.Align.END)
         self.send_btn.add_css_class("suggested-action")
         self.send_btn.add_css_class("circular")
         self.send_btn.connect("clicked", lambda *_: self.send())
@@ -303,7 +314,10 @@ class Window(Adw.ApplicationWindow):
         view.add_bottom_bar(bottom)
 
         self.connect("close-request", self._on_close)
-        self.add_dim("Type your message. Enter sends, Shift+Enter starts a new line.")
+        self._history_ok = True
+        self._restore_history()
+        self.hint = None
+        self._show_send_key()
         _background(self.session.announce_update)
         self.set_focus(self.input)
         self.refresh_status()
@@ -365,6 +379,57 @@ class Window(Adw.ApplicationWindow):
         self._log_stats()
         return GLib.SOURCE_CONTINUE
 
+    # --- chat history across restarts (~/.local/state/tuxbutler/chat-history.jsonl) ----------
+    def _restore_history(self) -> None:
+        entries = load_history()
+        if not entries:
+            return
+        for e in entries:
+            self._render(e["kind"], e["text"])
+        if len(entries) >= HISTORY_KEEP:
+            try:
+                trim_history(entries)  # older entries out, the file does not grow without end
+            except OSError:
+                pass
+        self.add_dim("Earlier conversation restored. New conversation (or /new) clears it.")
+
+    def _render(self, kind: str, text: str) -> None:
+        if kind == "user":
+            self.add_user(text, record=False)
+        elif kind == "agent":
+            self.add_agent_text(text, record=False)
+        elif kind == "error":
+            self.add_error(text, record=False)
+        else:  # tool lines and decided approval cards
+            self.add_dim(text)
+
+    def _record(self, kind: str, text: str) -> None:
+        if not self._history_ok:
+            return
+        try:
+            append_history(kind, text)
+        except OSError as e:
+            self._history_ok = False  # one notice, not one per message
+            self.toast(f"Chat history not saved: {e.strerror or e}")
+
+    # --- send key ---------------------------------------------------------------------------
+    def _on_send_key(self, act, value) -> None:
+        act.set_state(value)
+        self.send_key = SEND_CTRL_ENTER if value.get_boolean() else SEND_ENTER
+        self._show_send_key()
+        try:
+            save_send_key(self.send_key)
+        except OSError as e:
+            self.toast(f"Setting not saved: {e.strerror or e}")
+
+    def _show_send_key(self) -> None:
+        ctrl = self.send_key == SEND_CTRL_ENTER
+        self.send_btn.set_tooltip_text("Send (Ctrl+Enter)" if ctrl else "Send (Enter)")
+        if self.hint is not None and self.hint.get_parent() is self.list:
+            self.list.remove(self.hint)
+        self.hint = _label(send_hint(self.send_key), "dim-label", "caption")
+        self._append(self.hint)
+
     # --- text size ------------------------------------------------------------------------
     def change_font(self, step: int) -> None:
         scale = next_font_scale(self.font_scale, step)
@@ -377,7 +442,9 @@ class Window(Adw.ApplicationWindow):
         except OSError as e:
             self.toast(f"Text size not saved: {e.strerror or e}")
 
-    def add_user(self, text: str) -> None:
+    def add_user(self, text: str, record: bool = True) -> None:
+        if record:
+            self._record("user", text)
         self._stick = True  # own message: jump back down
         lab = _label(text)
         lab.add_css_class("tb-user")
@@ -385,7 +452,9 @@ class Window(Adw.ApplicationWindow):
         lab.set_margin_start(80)
         self._append(lab)
 
-    def add_agent_text(self, text: str) -> None:
+    def add_agent_text(self, text: str, record: bool = True) -> None:
+        if record:
+            self._record("agent", text)
         lab = _label(link_markup(plain_text(text)), markup=True)
         lab.connect("activate-link", self._on_link)
         self._append(lab)
@@ -414,7 +483,13 @@ class Window(Adw.ApplicationWindow):
     def add_dim(self, text: str) -> None:
         self._append(_label(text, "dim-label", "caption"))
 
-    def add_error(self, text: str) -> None:
+    def add_tool(self, text: str) -> None:
+        self._record("tool", text)
+        self.add_dim(text)
+
+    def add_error(self, text: str, record: bool = True) -> None:
+        if record:
+            self._record("error", text)
         self._append(_label(f"! {text}", "error"))
 
     def add_card(self, prompt: Prompt, fut: Future) -> None:
@@ -442,17 +517,23 @@ class Window(Adw.ApplicationWindow):
         card = prompt.handle
         if card is None:
             if result or warning:
-                self.add_dim(f"→ {result} {warning}".strip())
+                self.add_tool(f"→ {result} {warning}".strip())
             return
         text = {"approved": "Allowed.", "denied": "Denied.", "ok": "Done."}.get(result, result.capitalize())
         card.show_result(text or "Not delivered.", warning)
+        # In the restored chat a decided card is one line: what was asked, what came of it.
+        what = prompt.command.splitlines()[0] if prompt.kind == "elevated" else prompt.title
+        self._record("card", f"Approval: {strip_controls(what)} → {text or 'Not delivered.'} {warning}".strip())
 
     # --- turns ------------------------------------------------------------------------
     def _on_key(self, ctrl, keyval, keycode, state):
-        if keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter) and not state & Gdk.ModifierType.SHIFT_MASK:
+        if keyval not in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
+            return False
+        if sends_on_enter(self.send_key, bool(state & Gdk.ModifierType.CONTROL_MASK),
+                          bool(state & Gdk.ModifierType.SHIFT_MASK)):
             self.send()
             return True
-        return False
+        return False  # the text view inserts the new line
 
     def set_busy(self, busy: bool) -> None:
         self.busy = busy
@@ -468,6 +549,9 @@ class Window(Adw.ApplicationWindow):
         buf.set_text("")
         if text.lower() in EXIT_WORDS:
             self.close()
+            return
+        if text == "/new":  # as in the terminal chat
+            self.new_conversation()
             return
         self.add_user(text)
         self.set_busy(True)
@@ -518,7 +602,13 @@ class Window(Adw.ApplicationWindow):
             if not (isinstance(child, Card) and not child.fut.done()):
                 self.list.remove(child)  # open approval cards stay: they are not part of the chat
             child = nxt
+        try:
+            clear_history()
+            self._history_ok = True
+        except OSError as e:
+            self.toast(f"Saved chat history not cleared: {e.strerror or e}")
         self.add_dim("New conversation.")
+        self._show_send_key()
 
     # --- status, notifications --------------------------------------------------------
     def refresh_status(self) -> None:
