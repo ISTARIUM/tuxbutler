@@ -9,6 +9,7 @@ import sys
 
 from .brokerd import RUNDIR
 from .client import Client, access_hint
+from .display import butler_summary
 
 APPROVE_SOCK = f"{RUNDIR}/approve.sock"
 
@@ -111,7 +112,7 @@ def cmd_butler_log(b, a) -> int:
             print(json.dumps(r, ensure_ascii=False))
             continue
         what = "undo" if r.get("action") == "undo" else r.get("action", "")
-        line = f"{r.get('ts', '')[:19]}  {r.get('status', ''):7} {what:22} {r.get('summary') or ''}"
+        line = f"{r.get('ts', '')[:19]}  {r.get('status', ''):7} {what:22} {butler_summary(r)}"
         if r.get("error"):
             line += f"  ({r['error']})"
         print(line)
@@ -123,6 +124,13 @@ def cmd_butler_log(b, a) -> int:
 _STATE_DE = {"done": "erledigt", "open": "offen", "skipped": "entfällt", "blocked": "BLOCKIERT",
              "info": "info", "owner": "du"}
 _YES = ("y", "yes", "j", "ja")
+# What Ctrl-C left behind, by where `tuxbutler rezept` was.
+_ABORT = {
+    "plan": "Abgebrochen. Nichts geändert.",
+    "run": "Abgebrochen. Ein schon laufender Schritt wird noch fertig, danach hält das Rezept "
+           "an. Nochmal starten setzt dort fort.",
+    "owner": "Abgebrochen. Die übrigen Fragen entfallen; nochmal starten stellt sie erneut.",
+}
 
 
 def _indent(text: str, prefix: str = "      | ") -> str:
@@ -157,14 +165,29 @@ def _effect_lines(s: dict) -> list[str]:
     return []
 
 
+def _owner_request(butler, s: dict):
+    from .recipes import OWNER_ACTIONS
+    action = OWNER_ACTIONS[s["effect"].get("action", "autostart")]
+    return butler.classify(action, {"app": s["effect"]["app"]})
+
+
+def _owner_question(butler, req) -> str:
+    """The question for an owner step, in German like the rest of the recipe output (the
+    butler's own summary is English: it is what the chat and the app show)."""
+    name = butler.app_name(req.args["app"])
+    if req.plan.get("mode") == "unhide":
+        return f"{name} beim Anmelden wieder starten (TuxButlers Abschalt-Eintrag entfernen)"
+    return f"{name} beim Anmelden starten ({req.args['app']} in den Autostart-Ordner kopieren)"
+
+
 def _owner_state(butler, s: dict) -> tuple[bool, str]:
     """(can run, text) for an owner step, decided by the butler's own checks."""
     from .butler import Rejected
     try:
-        req = butler.classify("user.autostart_add", {"app": s["effect"]["app"]})
+        req = _owner_request(butler, s)
+        return True, _owner_question(butler, req)
     except Rejected as e:
         return False, str(e)
-    return True, req.summary
 
 
 def _print_plan(p: dict, butler) -> None:
@@ -205,7 +228,7 @@ def _print_plan(p: dict, butler) -> None:
                 print(line)
 
 
-def _print_event(ev: dict) -> None:
+def _print_event(ev: dict, handoffs: list | None = None) -> None:
     if ev.get("event") == "recipe_auth":
         print("Das System fragt jetzt nach deinem Passwort ...")
     elif ev.get("event") == "recipe_step":
@@ -220,9 +243,14 @@ def _print_event(ev: dict) -> None:
                 print(f"    alte Fassung gesichert: {b}")
             if ev.get("handoff"):
                 print("\n  Das machst du selbst:\n" + _indent(ev["handoff"], "    ") + "\n")
+                if handoffs is not None:
+                    handoffs.append(ev["handoff"])
 
 
-def _owner_steps(butler, p: dict) -> None:
+def _owner_steps(butler, p: dict) -> bool:
+    """False if a step the owner said yes to did not go through."""
+    from .butler import Rejected
+    all_ok = True
     for s in p["steps"]:
         if s["state"] != "owner":
             continue
@@ -233,12 +261,52 @@ def _owner_steps(butler, p: dict) -> None:
         if input(f"{text}? [j/N] ").strip().lower() not in _YES:
             print("Nicht gemacht.")
             continue
-        req = butler.classify("user.autostart_add", {"app": s["effect"]["app"]})
-        res = butler.run(req)
-        print(res.get("output") or f"Fehler: {res.get('error')}")
+        try:
+            res = butler.run(_owner_request(butler, s))
+        except Rejected as e:
+            res = {"status": "rejected", "error": str(e)}
+        print("Erledigt." if res.get("status") == "ok" and not res.get("note")
+              else res.get("output") if res.get("status") == "ok" else f"Fehler: {res.get('error')}")
+        all_ok = all_ok and res.get("status") == "ok"
+    return all_ok
+
+
+def _hints(p: dict, new: set[str] | None) -> list[str]:
+    """Hint texts for the end of a run. A hint with `nur_wenn_neu` only shows if one of
+    its steps installed something in this run (`new`: ids of steps that ran ok); None
+    (dry run) shows every hint."""
+    out = []
+    for s in p["steps"]:
+        if s["typ"] != "hinweis" or s["state"] == "skipped":
+            continue
+        cond = s.get("nur_wenn_neu")
+        if cond and new is not None and not new & set(cond):
+            continue
+        out.append(s.get("text", ""))
+    # Plans of an older broker carry only the texts.
+    return out if any(s["typ"] == "hinweis" and "text" in s for s in p["steps"]) else list(p["hints"])
+
+
+def _recipe_failed(res: dict) -> bool:
+    if res.get("type") == "error" or res.get("status") not in ("ok", None):
+        print(f"Fehler: {res.get('error') or res.get('status')}", file=sys.stderr)
+        return True
+    return False
 
 
 def cmd_recipe(a) -> int:
+    """`tuxbutler rezept`. Ctrl-C ends it with a short line and exit 130, no traceback.
+    During a run the broker sees the connection close, lets the running step finish and
+    stops before the next one; running the recipe again resumes there."""
+    state = {"phase": "plan"}
+    try:
+        return _cmd_recipe(a, state)
+    except KeyboardInterrupt:
+        print("\n" + _ABORT[state["phase"]], file=sys.stderr)
+        return 130
+
+
+def _cmd_recipe(a, state: dict) -> int:
     from . import recipes
     if a.name is None:
         items = recipes.available()
@@ -258,14 +326,15 @@ def cmd_recipe(a) -> int:
     butler = Butler()
     with _connect(a.socket) as c:
         res = c.request("recipe_plan", name=a.name, options=options)
-        if _failed(res):
+        if _recipe_failed(res):
             return 1
         p = res["plan"]
         _print_plan(p, butler)
         if a.trockenlauf:
-            if p["hints"]:
+            hints = _hints(p, None)
+            if hints:
                 print("\nAm Ende bekommst du diese Hinweise:")
-            for h in p["hints"]:
+            for h in hints:
                 print(_indent(h, "  "))
             if p["blocked"]:
                 print("\nBlockierte Schritte: das Rezept würde so nicht laufen. "
@@ -276,31 +345,46 @@ def cmd_recipe(a) -> int:
         if p["blocked"]:
             print("\nBlockierte Schritte: das Rezept läuft so nicht. Nichts geändert.")
             return 1
-        status = "ok"
+        status, results, handoffs = "ok", [], []
         if p["needs_password"]:
             q = "\nDiese Schritte ausführen? Danach fragt das System einmal nach deinem Passwort. [j/N] "
             if input(q).strip().lower() not in _YES:
                 print("Nicht ausgeführt.")
                 return 1
-            res = c.request("recipe_run", on_event=_print_event, name=a.name, options=options,
-                            plan_hash=p["plan_hash"])
-            status = res.get("status")
+            state["phase"] = "run"
+            res = c.request("recipe_run", on_event=lambda ev: _print_event(ev, handoffs),
+                            name=a.name, options=options, plan_hash=p["plan_hash"])
+            status, results = res.get("status"), res.get("results") or []
             if status not in ("ok", "failed"):
                 print(f"Nicht ausgeführt: {res.get('error') or status}" if status != "stopped"
                       else "Angehalten: die übrigen Schritte laufen nicht. Nochmal starten "
                            "setzt beim offenen Schritt fort.")
+                _print_handoffs(handoffs)
                 return 1
         else:
             print("\nAlle Schritte mit Systemrechten sind schon erledigt.")
-    _owner_steps(butler, p)
-    if p["hints"]:
+    state["phase"] = "owner"
+    owner_ok = _owner_steps(butler, p)
+    # Hints such as "log out once" only after a fresh install in this run, not on reruns.
+    hints = _hints(p, {r.get("step") for r in results if r.get("status") == "ok"})
+    if hints:
         print()
-        for h in p["hints"]:
+        for h in hints:
             print(h)
-    if status == "failed":
+    # What only the owner can do (e.g. enroll the MOK key) scrolled away above: once more.
+    _print_handoffs(handoffs)
+    if status == "failed" or not owner_ok:
         print("\nNicht alles hat geklappt (siehe oben). Nochmal starten setzt dort fort.")
         return 1
+    print("\nAlles erledigt.")
     return 0
+
+
+def _print_handoffs(handoffs: list) -> None:
+    if handoffs:
+        print("\nNoch offen, das machst du selbst:")
+        for h in handoffs:
+            print(_indent(h, "  "))
 
 
 def _is_root() -> bool:

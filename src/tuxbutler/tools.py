@@ -62,6 +62,9 @@ USER_DESCRIPTIONS = {
     "user.apps_list": "List the apps installed for the owner (desktop id and name).",
     "user.default_app_get": "Which app opens a file type or link type for the owner.",
     "user.default_app_set": "Set the app that opens a file type, or http/https/mailto links.",
+    "user.default_browser_set": "Make an installed browser the owner's default web browser (http and "
+                                "https links and HTML files at once; one approval, one undo). Prefer "
+                                "this over three user_default_app_set calls.",
     "user.autostart_list": "List what starts when the owner logs in.",
     "user.autostart_add": "Start an installed app when the owner logs in.",
     "user.autostart_remove": "Stop an app from starting at login (entries tuxbutler added, or system entries).",

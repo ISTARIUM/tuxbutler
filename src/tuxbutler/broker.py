@@ -26,6 +26,9 @@ from .validate import ValidationError
 CONFIRM_TTL = 15 * 60
 MAX_PENDING = 5  # more open approvals only invite blind approving (spec §7)
 NEEDS_APPROVAL = (CONFIRM, ELEVATED)
+# A recipe run whose owner client went away mid-run (audit status, run result).
+ABORTED = "aborted"
+CLIENT_GONE = "owner client disconnected"
 Emit = Callable[[dict], Awaitable[None]]
 
 # --- elevated (concept-butler §4) -------------------------------------------
@@ -473,7 +476,10 @@ class Broker:
         return {"status": "ok", "plan": plan}
 
     async def recipe_run(self, peer: Peer, name, options, plan_hash, peer_start: int | None = None,
-                         emit: Emit | None = None) -> dict:
+                         emit: Emit | None = None, gone=None) -> dict:
+        """`gone()` is true once the owner's client has disconnected (Ctrl-C, window
+        closed). The run then stops before the next step and ends as "aborted"; the step
+        running at that moment finishes (never kill apt or dpkg halfway)."""
         rid = secrets.token_hex(6)
         if not self.policy.may_approve(peer):
             return self._reject(rid, peer, "recipe.run", "approver not allowed")
@@ -481,7 +487,7 @@ class Broker:
             return {"status": "rejected", "request": rid, "error": "a recipe is running already"}
         self._recipe_running = True
         try:
-            return await self._recipe_run(rid, peer, name, options, plan_hash, peer_start, emit)
+            return await self._recipe_run(rid, peer, name, options, plan_hash, peer_start, emit, gone)
         except Exception as e:  # never leave the owner without answer and final record
             print(f"broker: recipe {rid}: {e!r}", file=sys.stderr)
             self._log(rid, peer, "recipe.run", "error", reason=type(e).__name__,
@@ -490,10 +496,20 @@ class Broker:
         finally:
             self._recipe_running = False
 
-    async def _recipe_run(self, rid, peer, name, options, plan_hash, peer_start, emit) -> dict:
+    async def _recipe_run(self, rid, peer, name, options, plan_hash, peer_start, emit, gone=None) -> dict:
+        lost = []
+
+        def detached() -> bool:
+            return bool(lost) or (gone is not None and gone())
+
         async def say(ev: dict):
-            if emit:
-                await emit({"type": "event", "request": rid, **ev})
+            # A client that went away must not turn the run into an "internal error":
+            # remember it, the step loop stops before the next step.
+            if emit and not detached():
+                try:
+                    await emit({"type": "event", "request": rid, **ev})
+                except (ConnectionError, OSError):
+                    lost.append(True)
 
         def refuse(reason: str, **extra) -> dict:
             self._log(rid, peer, "recipe.run", "rejected", reason=reason, **extra)
@@ -535,24 +551,35 @@ class Broker:
                 return refuse(str(e), **ids)
             if now["plan_hash"] != plan_hash:
                 return refuse("system changed, look again", **ids)
+            if detached():  # gone during the password prompt: nothing ran yet
+                self._log(rid, peer, "recipe.run", ABORTED, args=args, tier=ELEVATED, approver=who,
+                          reason=CLIENT_GONE, **ids)
+                return {"status": ABORTED, "request": rid, "results": []}
             try:
                 snap = await asyncio.to_thread(self.elevated_snapshotter.take, rid)
             except (SnapshotError, OSError) as e:
                 print(f"broker: snapshot for recipe {rid} failed: {e}", file=sys.stderr)
                 self._log(rid, peer, "recipe.run", "failed", reason="snapshot failed", **ids)
                 return {"status": "failed", "request": rid, "error": "snapshot failed"}
-            status, results = await self._recipe_steps(rid, peer, recipe, now, ids, who, snap, say)
+            status, results = await self._recipe_steps(rid, peer, recipe, now, ids, who, snap, say,
+                                                       detached)
+        extra = {"reason": CLIENT_GONE} if status == ABORTED else {}
         self._log(rid, peer, "recipe.run", status, args=args, tier=ELEVATED, approver=who,
-                  snapshot=snap, **ids)
+                  snapshot=snap, **extra, **ids)
         return {"status": status, "request": rid, "results": results}
 
-    async def _recipe_steps(self, rid, peer, recipe, plan, ids, who, snap, say) -> tuple[str, list]:
+    async def _recipe_steps(self, rid, peer, recipe, plan, ids, who, snap, say,
+                            detached=lambda: False) -> tuple[str, list]:
         """Open root steps in recipe order, after one `apt-get update` if an apt package is
         open. A deviation stops the run; a failed step stops it unless the recipe says
-        `bei_fehler = "weiter"` for that step. Replaced files are backed up per run."""
+        `bei_fehler = "weiter"` for that step. Replaced files are backed up per run.
+        If the owner's client went away, the run stops before the next step ("aborted");
+        the next run re-plans from the real system state and resumes there."""
         steps = {s["id"]: s for s in recipe.steps}
         ctx = recipes.new_context(rid)
         status, results = "ok", []
+        if detached():
+            return ABORTED, results
         if recipes.needs_refresh(recipe, plan):
             # Fresh package lists first: the plan showed packages the old lists did not know
             # as open. A failure is reported; the package steps then decide on their own.
@@ -576,6 +603,8 @@ class Broker:
                 ctx["source_ahead"] = True
             if entry["side"] != recipes.ROOT or entry["state"] != recipes.OPEN:
                 continue
+            if detached():
+                return ABORTED, results
             action = f"recipe.{step['typ']}"
             log_args = recipes.audit_args(step)
             await say({"event": "recipe_step", "step": step["id"], "phase": "start"})

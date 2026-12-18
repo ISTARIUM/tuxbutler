@@ -353,15 +353,24 @@ def _v_modul(s, where):
             "bei_fehler": _on_error(s, where)}
 
 
+# Owner-account actions a `nutzer` step may name -> the butler action it runs.
+OWNER_ACTIONS = {"autostart": "user.autostart_add"}
+
+
 def _v_nutzer(s, where):
     _keys(s, {"aktion", "app"}, set(), where)
-    return {"aktion": _check(v.OneOf("aktion", ("autostart",)), s["aktion"], where),
+    return {"aktion": _check(v.OneOf("aktion", tuple(OWNER_ACTIONS)), s["aktion"], where),
             "app": _check(_DESKTOP_ID, s["app"], where)}
 
 
 def _v_hinweis(s, where):
-    _keys(s, {"text"}, set(), where)
-    return {"text": _check(_LONG, s["text"], where)}
+    _keys(s, {"text"}, {"nur_wenn_neu"}, where)
+    out = {"text": _check(_LONG, s["text"], where)}
+    if "nur_wenn_neu" in s:  # ids checked in parse(): earlier package steps only
+        out["nur_wenn_neu"] = _str_list(s["nur_wenn_neu"], _ID, where)
+        if not out["nur_wenn_neu"]:
+            raise RecipeError(f"{where}: nur_wenn_neu must name at least one step")
+    return out
 
 
 # type -> (validator of the type's own keys, side). The closed set of step types.
@@ -445,10 +454,15 @@ def parse(name: str, data: bytes) -> Recipe:
                 for x in steps):
             raise RecipeError(f"{where}: needs an earlier paket step installing apt package "
                               f"{FLATPAK_PKG}")
-        steps.append({"id": sid, "typ": typ, "side": side,
-                      "titel": _check(_TITLE, s.get("titel"), where),
-                      "wenn": _when(s["wenn"], options, where) if "wenn" in s else {},
-                      **validator(own, where)})
+        step = {"id": sid, "typ": typ, "side": side,
+                "titel": _check(_TITLE, s.get("titel"), where),
+                "wenn": _when(s["wenn"], options, where) if "wenn" in s else {},
+                **validator(own, where)}
+        # A hint shown only after a fresh install names earlier package steps.
+        for ref in step.get("nur_wenn_neu", ()):
+            if not any(x["id"] == ref and x["typ"] == "paket" for x in steps):
+                raise RecipeError(f"{where}: nur_wenn_neu names no earlier paket step: {ref}")
+        steps.append(step)
     return Recipe(name, hashlib.sha256(data).hexdigest(),
                   _check(_TITLE, raw["titel"], "titel"),
                   _check(_LONG, raw["beschreibung"], "beschreibung") if "beschreibung" in raw else "",
@@ -468,7 +482,7 @@ def _trusted(st: os.stat_result, what: str) -> None:
 
 def load(name, directory: str = RECIPE_DIR) -> Recipe:
     if not isinstance(name, str) or not NAME.fullmatch(name):
-        raise RecipeError("recipe name must be 1..40 characters a-z, 0-9, -")
+        raise RecipeError("Rezeptname: 1 bis 40 Zeichen a-z, 0-9, -")
     as_root = os.geteuid() == 0
     try:
         dfd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
@@ -481,7 +495,7 @@ def load(name, directory: str = RECIPE_DIR) -> Recipe:
             fd = os.open(name + ".toml", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
                          dir_fd=dfd)
         except FileNotFoundError:
-            raise RecipeError(f"no recipe named {name}") from None
+            raise RecipeError(f"kein Rezept namens {name}") from None
         except OSError as e:
             raise RecipeError(f"recipe {name} not readable: {e.strerror}") from None
     finally:
@@ -516,18 +530,22 @@ def available(directory: str = RECIPE_DIR) -> list[tuple[str, str]]:
 
 
 def resolve_options(recipe: Recipe, given) -> dict[str, str]:
-    """Owner's choices over the recipe's defaults. Only listed values, never a guess."""
+    """Owner's choices over the recipe's defaults. Only listed values, never a guess.
+    The owner reads these errors at `tuxbutler rezept --option`: German, like the plan."""
     given = {} if given is None else given
     if not isinstance(given, dict):
-        raise RecipeError("options must be an object")
+        raise RecipeError("Optionen müssen als name=wert angegeben werden")
     unknown = sorted(str(k)[:40] for k in given if k not in recipe.options)
     if unknown:
-        raise RecipeError(f"unknown option(s): {', '.join(unknown)}")
+        known = ", ".join(recipe.options) or "keine"
+        raise RecipeError(f"unbekannte Option{'en' if len(unknown) > 1 else ''}: "
+                          f"{', '.join(unknown)} (dieses Rezept kennt: {known})")
     out = {}
     for k, o in recipe.options.items():
         val = given.get(k, o["standard"])
         if val not in o["werte"]:
-            raise RecipeError(f"option {k} must be one of: {', '.join(o['werte'])}")
+            raise RecipeError(f"Option {k}: {str(val)[:40]} ist nicht möglich; "
+                              f"möglich: {', '.join(o['werte'])}")
         out[k] = val
     return out
 
@@ -1163,6 +1181,9 @@ def plan(recipe: Recipe, given_options, host: Host) -> dict:
             inv = inventory(s, host)
         elif s["typ"] == "hinweis":
             e["state"] = INFO
+            e["text"] = s["text"]
+            if s.get("nur_wenn_neu"):
+                e["nur_wenn_neu"] = list(s["nur_wenn_neu"])
             hints.append(s["text"])
         elif s["typ"] == "nutzer":
             e["state"] = OWNER

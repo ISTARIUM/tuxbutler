@@ -22,10 +22,11 @@ gi.require_version("Adw", "1")
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango  # noqa: E402
 
 from . import __version__  # noqa: E402
-from .display import (audit_line, butler_line, check_link, link_markup, plain_text,  # noqa: E402
-                      reveal, strip_controls)
+from .display import (STATS_EVERY, STATS_SECONDS, audit_line, butler_line, check_link,  # noqa: E402
+                      font_css, link_markup, load_font_scale, next_font_scale, plain_text, reveal,
+                      rss_bytes, save_font_scale, stats_enabled, stats_line, strip_controls)
 from .session import (APPROVE_SOCK, CHAT_SOCK, EXIT_WORDS, UI, Prompt, Session, Unavailable,  # noqa: E402
-                      set_result, should_notify)
+                      card_failed, set_result, should_notify)
 
 APP_ID = "eu.istarium.tuxbutler"
 POLL_SECONDS = 10  # approve.sock while idle: requests from elsewhere (CLI, a cancelled turn)
@@ -226,14 +227,31 @@ class Window(Adw.ApplicationWindow):
         menu = Gio.Menu()
         menu.append("Change log", "win.changelog")
         menu.append("My account changes", "win.butlerlog")
+        text_size = Gio.Menu()
+        text_size.append("Larger text", "win.zoom-in")
+        text_size.append("Smaller text", "win.zoom-out")
+        text_size.append("Normal text size", "win.zoom-reset")
+        menu.append_section(None, text_size)
         menu.append("About tuxbutler", "app.about")
         header.pack_end(Gtk.MenuButton(icon_name="open-menu-symbolic", menu_model=menu,
                                        tooltip_text="Menu"))
         view.add_top_bar(header)
-        for name, fn in (("changelog", self.show_changelog), ("butlerlog", self.show_butler_log)):
+        for name, fn in (("changelog", self.show_changelog), ("butlerlog", self.show_butler_log),
+                         ("zoom-in", lambda: self.change_font(1)),
+                         ("zoom-out", lambda: self.change_font(-1)),
+                         ("zoom-reset", lambda: self.change_font(0))):
             act = Gio.SimpleAction.new(name, None)
             act.connect("activate", lambda *_, f=fn: f())
             self.add_action(act)
+        # Text size: the owner's choice from ~/.config/tuxbutler/app.json, all of the window.
+        self.add_css_class("tb-window")
+        self.font_scale = load_font_scale()
+        self.font_css = Gtk.CssProvider()
+        self.font_css.load_from_string(font_css(self.font_scale))
+        Gtk.StyleContext.add_provider_for_display(self.get_display(), self.font_css,
+                                                  Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 1)
+        # Measurement hook (TUXBUTLER_APP_STATS=1): nothing at all is counted otherwise.
+        self._stats = {"messages": 0, "t0": None, "last_ms": None} if stats_enabled() else None
 
         body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         self.status_banner = Adw.Banner()
@@ -290,6 +308,8 @@ class Window(Adw.ApplicationWindow):
         self.set_focus(self.input)
         self.refresh_status()
         self._poll_id = GLib.timeout_add_seconds(POLL_SECONDS, self._poll)
+        self._stats_id = (GLib.timeout_add_seconds(STATS_SECONDS, self._stats_tick)
+                          if self._stats is not None else None)
         _background(self.session.approvals.check)
 
     # --- chat list --------------------------------------------------------------------
@@ -305,6 +325,9 @@ class Window(Adw.ApplicationWindow):
         if self._stick:
             adj = self.scroller.get_vadjustment()
             adj.set_value(adj.get_upper() - adj.get_page_size())
+        if self._stats is not None and self._stats["t0"] is not None:
+            self._stats["last_ms"] = (time.monotonic() - self._stats["t0"]) * 1000
+            self._stats["t0"] = None
         return GLib.SOURCE_REMOVE
 
     def _track_bottom(self, adj):
@@ -313,7 +336,46 @@ class Window(Adw.ApplicationWindow):
         self._stick = adj.get_value() >= adj.get_upper() - adj.get_page_size() - 24
 
     def _append(self, widget: Gtk.Widget) -> None:
+        if self._stats is None:
+            self.list.append(widget)
+            return
+        st = self._stats
+        st["t0"] = time.monotonic()  # until the scroll that shows it has run
         self.list.append(widget)
+        st["messages"] += 1
+        if not self._stick:  # no scroll follows: the append alone
+            st["last_ms"], st["t0"] = (time.monotonic() - st["t0"]) * 1000, None
+        if st["messages"] % STATS_EVERY == 0:
+            self._log_stats()
+
+    # --- measurement hook (TUXBUTLER_APP_STATS=1) ------------------------------------------
+    def _count_widgets(self, w: Gtk.Widget) -> int:
+        n, child = 1, w.get_first_child()
+        while child is not None:
+            n += self._count_widgets(child)
+            child = child.get_next_sibling()
+        return n
+
+    def _log_stats(self) -> None:
+        st = self._stats
+        print(stats_line(st["messages"], self._count_widgets(self.list) - 1, rss_bytes(),
+                         st["last_ms"]), file=sys.stderr, flush=True)
+
+    def _stats_tick(self) -> bool:
+        self._log_stats()
+        return GLib.SOURCE_CONTINUE
+
+    # --- text size ------------------------------------------------------------------------
+    def change_font(self, step: int) -> None:
+        scale = next_font_scale(self.font_scale, step)
+        if scale == self.font_scale and step != 0:
+            return
+        self.font_scale = scale
+        self.font_css.load_from_string(font_css(scale))
+        try:
+            save_font_scale(scale)
+        except OSError as e:
+            self.toast(f"Text size not saved: {e.strerror or e}")
 
     def add_user(self, text: str) -> None:
         self._stick = True  # own message: jump back down
@@ -358,7 +420,19 @@ class Window(Adw.ApplicationWindow):
     def add_card(self, prompt: Prompt, fut: Future) -> None:
         if fut.done():  # stopped or expired before it could be shown
             return
-        card = Card(prompt, fut)
+        try:
+            card = Card(prompt, fut)
+        except Exception as e:  # noqa: BLE001 - a card that cannot be drawn must not hang
+            # Visible in the chat and in the owner log, and answered no: otherwise the
+            # request waits for a click on a card nobody sees (round 4, GTK 3 call).
+            print(f"tuxbutler-app: approval card failed: {e!r}", file=sys.stderr)
+            self._stick = True
+            butler, exc = self.session.butler, e
+
+            def work():  # the owner log fsyncs: not on the main loop
+                _idle(self.add_error, strip_controls(card_failed(butler, prompt, fut, exc)))
+            _background(work)
+            return
         prompt.handle = card
         self._stick = True  # a question must be seen
         self._append(card)
@@ -494,6 +568,8 @@ class Window(Adw.ApplicationWindow):
 
     def _on_close(self, *_):
         GLib.source_remove(self._poll_id)
+        if self._stats_id is not None:
+            GLib.source_remove(self._stats_id)
         self.session.stop()
         return False
 
@@ -581,6 +657,10 @@ class App(Adw.Application):
         css.load_from_string(CSS)
         Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css,
                                                   Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        for action, keys in (("win.zoom-in", ["<Control>plus", "<Control>equal", "<Control>KP_Add"]),
+                             ("win.zoom-out", ["<Control>minus", "<Control>KP_Subtract"]),
+                             ("win.zoom-reset", ["<Control>0", "<Control>KP_0"])):
+            self.set_accels_for_action(action, keys)
 
     def do_activate(self):
         # Single instance: a second start lands here in the first process.

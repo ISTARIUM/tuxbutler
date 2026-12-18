@@ -469,6 +469,20 @@ class Session:
         return res.get("records", [])
 
 
+def card_failed(butler: Butler, prompt: Prompt, fut: Future, exc: BaseException) -> str:
+    """A front end could not show an approval question (e.g. building the card raised).
+    The answer is no, so nothing waits for a click that cannot come; the owner log keeps
+    a record; the returned text is for the chat view."""
+    set_result(fut, False)
+    error = f"{type(exc).__name__}: {exc}"
+    try:
+        butler.log_problem(f"approval card could not be shown, answered no: {prompt.title}", error)
+        logged = ""
+    except OSError as e:
+        logged = f" (not logged: {e.strerror or e})"
+    return f"An approval question could not be shown and was answered no: {prompt.title} ({error}){logged}"
+
+
 def set_result(fut: Future, value) -> bool:
     """Resolve a Future from the UI; False if it was cancelled meanwhile (expired, stopped)."""
     try:

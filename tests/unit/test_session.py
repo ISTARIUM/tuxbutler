@@ -709,6 +709,105 @@ def test_app_calls_only_gtk_methods_that_exist():
     assert unknown == []
 
 
+# --- a6: app helpers without a display ------------------------------------------------------------
+def test_card_build_error_answers_no_and_lands_in_the_owner_log(tmp_path):
+    from concurrent.futures import Future
+
+    from tuxbutler.butler import Butler
+    from tuxbutler.session import card_failed
+    b = Butler(home=str(tmp_path), data_dirs=[])
+    fut = Future()
+    text = card_failed(b, Prompt("elevated", "Administrator command requested"), fut,
+                       AttributeError("'ScrolledWindow' object has no attribute 'x'"))
+    assert fut.result(timeout=0) is False  # nothing hangs on a card nobody sees
+    assert "answered no" in text and "AttributeError" in text
+    rec = b.history()[-1]
+    assert rec["action"] == "app.problem" and rec["status"] == "error"
+    assert "Administrator command requested" in rec["summary"] and "AttributeError" in rec["error"]
+    assert b.last_change() is None  # a problem record is never something to undo
+
+
+def test_card_build_error_on_a_closed_question_still_reports(tmp_path):
+    from concurrent.futures import Future
+
+    from tuxbutler.butler import Butler
+    from tuxbutler.session import card_failed
+    fut = Future()
+    fut.cancel()
+    text = card_failed(Butler(home=str(tmp_path), data_dirs=[]), Prompt("broker", "pkg.purge"), fut,
+                       RuntimeError("boom"))
+    assert "pkg.purge" in text and fut.cancelled()
+
+
+def test_app_catches_card_errors_and_gates_the_stats():
+    import pathlib
+    import tuxbutler
+    src = (pathlib.Path(tuxbutler.__file__).parent / "app.py").read_text()
+    add_card = src[src.index("    def add_card("):src.index("    def card_decided(")]
+    assert "except Exception" in add_card and "card_failed(" in add_card
+    assert "stats_enabled()" in src
+    append = src[src.index("    def _append("):src.index("    def add_user(")]
+    # off: exactly one check, then the plain append
+    assert append.split("\n")[1:4] == ["        if self._stats is None:",
+                                       "            self.list.append(widget)",
+                                       "            return"]
+
+
+def test_font_scale_is_clamped_and_stepped():
+    from tuxbutler import display as d
+    assert d.clamp_font_scale(123) == 120 and d.clamp_font_scale(5) == d.FONT_SCALE_MIN
+    assert d.clamp_font_scale(900) == d.FONT_SCALE_MAX
+    assert d.clamp_font_scale("big") == d.clamp_font_scale(True) == d.clamp_font_scale(None) == 100
+    assert d.next_font_scale(100, 1) == 110 and d.next_font_scale(100, -1) == 90
+    assert d.next_font_scale(d.FONT_SCALE_MAX, 1) == d.FONT_SCALE_MAX
+    assert d.next_font_scale(150, 0) == 100
+    assert d.font_css(130) == "window.tb-window { font-size: 130%; }"
+
+
+def test_font_scale_persists_in_the_owner_config(tmp_path, monkeypatch):
+    from tuxbutler import display as d
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+    path = d.app_config_path()
+    assert path == str(tmp_path / "cfg/tuxbutler/app.json")
+    assert d.load_font_scale() == 100  # nothing saved yet
+    d.save_font_scale(140)
+    assert d.load_font_scale() == 140
+    assert os.stat(path).st_mode & 0o777 == 0o600
+    assert os.stat(os.path.dirname(path)).st_mode & 0o777 == 0o700
+    with open(path, "w") as f:
+        f.write('{"font_scale": 5000, "other": 1}')
+    assert d.load_font_scale() == d.FONT_SCALE_MAX
+    d.save_font_scale(90)
+    import json
+    assert json.load(open(path)) == {"font_scale": 90, "other": 1}  # other settings stay
+    with open(path, "w") as f:
+        f.write("not json")
+    assert d.load_font_scale() == 100
+
+
+def test_font_config_default_location(monkeypatch, tmp_path):
+    from tuxbutler import display as d
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    assert d.app_config_path() == str(tmp_path / ".config/tuxbutler/app.json")
+    assert d.app_config_path({"XDG_CONFIG_HOME": "relative"}) == str(tmp_path / ".config/tuxbutler/app.json")
+
+
+def test_app_stats_are_off_unless_asked_for(tmp_path):
+    from tuxbutler import display as d
+    assert not d.stats_enabled({}) and not d.stats_enabled({d.STATS_ENV: "0"})
+    assert d.stats_enabled({d.STATS_ENV: "1"})
+    statm = tmp_path / "statm"
+    statm.write_text("1000 256 100 1 0 300 0\n")
+    assert d.rss_bytes(str(statm)) == 256 * os.sysconf("SC_PAGE_SIZE")
+    assert d.rss_bytes(str(tmp_path / "missing")) is None
+    assert d.rss_bytes() > 0  # this process
+    line = d.stats_line(40, 123, 50 * 1048576, 12.345)
+    assert line == "tuxbutler-app stats: messages=40 widgets=123 rss=50.0 MiB last_append_scroll=12.3 ms"
+    assert "rss=unknown" in d.stats_line(0, 0, None, None)
+    assert d.STATS_SECONDS == 60
+
+
 def test_only_the_app_imports_gi():
     import pathlib
     import tuxbutler

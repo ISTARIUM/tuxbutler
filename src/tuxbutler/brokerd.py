@@ -26,7 +26,7 @@ _TAIL = IntRange("n", 1, 500)
 
 
 async def dispatch(broker: Broker, kind: str, peer: Peer, msg: dict, emit,
-                   peer_start: int | None = None) -> dict:
+                   peer_start: int | None = None, gone=None) -> dict:
     t = msg["type"]
     if t == "hello":
         if msg.get("version") != PROTOCOL_VERSION:
@@ -56,7 +56,8 @@ async def dispatch(broker: Broker, kind: str, peer: Peer, msg: dict, emit,
                                                                  msg.get("options"))}
         if t == "recipe_run":
             return {"type": "result", **await broker.recipe_run(
-                peer, msg.get("name"), msg.get("options"), msg.get("plan_hash"), peer_start, emit)}
+                peer, msg.get("name"), msg.get("options"), msg.get("plan_hash"), peer_start, emit,
+                gone)}
     return {"type": "error", "error": f"unknown request type: {t}"}
 
 
@@ -66,6 +67,7 @@ def make_handler(broker: Broker, kind: str):
     async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
         wlock = asyncio.Lock()
         tasks: set[asyncio.Task] = set()
+        closed = asyncio.Event()  # the client hung up; a running recipe stops at its next step
 
         async def send(msg: dict):
             async with wlock:
@@ -98,7 +100,7 @@ def make_handler(broker: Broker, kind: str):
                     async def emit(ev):
                         await send({"id": msg["id"], **ev})
                     try:
-                        reply = await dispatch(broker, kind, peer, msg, emit, peer_start)
+                        reply = await dispatch(broker, kind, peer, msg, emit, peer_start, closed.is_set)
                     except Exception as e:  # the client must never wait forever
                         print(f"brokerd: {msg.get('type')}: {e!r}", file=sys.stderr)
                         reply = {"type": "error", "error": "internal error"}
@@ -111,6 +113,7 @@ def make_handler(broker: Broker, kind: str):
         except (ConnectionError, BrokenPipeError):
             pass
         finally:
+            closed.set()
             # Pending confirm requests stay alive: an approved action still runs and is audited.
             if tasks:
                 await asyncio.gather(*tasks, return_exceptions=True)

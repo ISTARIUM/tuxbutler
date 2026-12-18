@@ -184,7 +184,10 @@ bei_fehler = "weiter"
 mensch = '''
 Das Kamera-Modul ließ sich nicht laden: Secure Boot lässt nur Module mit bestätigtem
 Schlüssel zu, und den Schlüssel, mit dem Ubuntu das Modul signiert hat, hast du noch nicht
-bestätigt. Das machst du selbst, TuxButler fasst Secure Boot und Schlüssel nie an:
+bestätigt. Das machst du selbst, TuxButler fasst Secure Boot und Schlüssel nie an.
+Ist auf diesem Rechner auch Windows mit BitLocker installiert (Dual-Boot), dann halte
+vorher deinen BitLocker-Wiederherstellungsschlüssel bereit: Windows kann nach diesem
+Schritt beim nächsten Start danach fragen.
 1. Im Terminal eingeben: sudo update-secureboot-policy --enroll-key
    Dabei legst du ein einmaliges Passwort fest. Du brauchst es nur beim nächsten Neustart.
 2. Rechner neu starten. Im blauen Bildschirm "Perform MOK management" wählst du
@@ -217,6 +220,8 @@ e) Versiegeln: Rechtsklick auf die MP4, Öffnen mit, "Aufnahme versiegeln".'''
 id = "abmelden"
 typ = "hinweis"
 titel = "Einmal ab- und wieder anmelden"
+# Only when this run installed one of these from Flathub, not on a rerun.
+nur_wenn_neu = ["obs", "edge-flathub"]
 text = '''
 Nach der ersten Installation aus Flathub einmal abmelden und wieder anmelden: erst dann
 zeigt das App-Menü OBS Studio (und Edge aus Flathub) an.'''

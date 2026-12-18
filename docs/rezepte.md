@@ -58,8 +58,8 @@ a recipe again resumes where it stopped.
 | `flatpak_quelle` | broker, root | the system-wide Flatpak remote `flathub` with a pinned key: needs an earlier `paket` step installing the apt package `flatpak`; downloads the recipe's `.flatpakrepo` over https (size cap), checks its `Url=` against the recipe and reads `GPGKey=` with the same key reader, then `flatpak remote-add --system --if-not-exists flathub` with a file holding only that URL and key | `flatpak remotes --system` lists `flathub` with the recipe's URL and `/var/lib/flatpak/repo/config` does not set `gpg-verify=false` for it |
 | `datei` | broker, root | writes a file verbatim from the recipe, atomically, owner root, mode 0644 or 0755 | same content and mode |
 | `modul` | broker, root | `modprobe -- <name>` for a code allowlist (`v4l2loopback`), then checks `/sys/module/<name>` and an optional device path. If modprobe reports a signature error ("Key was rejected by service", "Required key not available"), the step's `mensch` text tells the owner what only they can do (enroll the MOK key, confirm it after a reboot). If the module was already loaded but the device path is missing, it runs with older settings: the hint says to reboot. `bei_fehler = "weiter"` continues with the next step. | module loaded, path present |
-| `nutzer` | CLI, as the owner | autostart of an installed app through the butler (`user.autostart_add`, logged, undoable with `tuxbutler undo`); asked y/N | entry exists |
-| `hinweis` | CLI | text shown at the end | — |
+| `nutzer` | CLI, as the owner | `aktion = "autostart"`: autostart of an installed app (`user.autostart_add`). Through the butler, logged, undoable with `tuxbutler undo`; asked y/N | entry exists |
+| `hinweis` | CLI | text shown at the end. With `nur_wenn_neu = ["<step id>", …]` (earlier `paket` steps only) it shows only if one of those steps installed its package in this run, not on a rerun where everything was there already | — |
 
 Allowed targets:
 
@@ -185,6 +185,14 @@ the run" in the same way.
    with their backup path. The initial package list update is `recipe.apt_update`.
 6. **Blocked plan.** A plan with a blocked step never runs, and a dry run (`--trockenlauf`)
    of it exits with 1 as well.
+7. **Ctrl-C.** `tuxbutler rezept` prints one line ("Abgebrochen. …") and exits with 130. If
+   the run had started, the broker notices the closed connection: the step running at that
+   moment finishes (apt or dpkg are never killed halfway), no further step starts, and
+   `recipe.run` ends in the audit log with status `aborted`. Running the recipe again plans
+   from the real system state and resumes at the first open step.
+8. **End of a run.** After the owner steps come the hints, then once more everything only the
+   owner can do (such as enrolling the MOK key, which a module step reports) so it does not
+   scroll away, and on a clean run the line "Alles erledigt.".
 
 ## 5. Adding a recipe
 

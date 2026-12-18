@@ -100,6 +100,8 @@ _KEY = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 _APP = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.+-]{0,200}")
 _MIME = re.compile(r"[a-z0-9][a-z0-9.+-]{0,63}/[a-z0-9][a-z0-9.+-]{0,63}")
 _SCHEMES = ("x-scheme-handler/http", "x-scheme-handler/https", "x-scheme-handler/mailto")
+# What "default web browser" means: one approval, one undo entry for all three.
+BROWSER_TYPES = ("x-scheme-handler/http", "x-scheme-handler/https", "text/html")
 _UUID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,100}@[A-Za-z0-9][A-Za-z0-9._+-]{0,100}")
 _NAME = re.compile(r"\w[\w .,()+&-]{0,63}")
 _BINDING = re.compile(r"(?:<(?:Super|Primary|Control|Ctrl|Alt|Shift|Meta|Hyper)>){0,4}[A-Za-z0-9_]{1,32}")
@@ -136,6 +138,7 @@ ACTIONS: dict[str, tuple[str, dict]] = {
     "user.default_app_get": (READ, {"mime": _s("MIME type, e.g. application/pdf", 128)}),
     "user.default_app_set": (APPROVE, {"mime": _s("MIME type, e.g. application/pdf or "
                                                   "x-scheme-handler/https", 128), "app": _APP_P}),
+    "user.default_browser_set": (APPROVE, {"app": _APP_P}),
     "user.autostart_list": (READ, {}),
     "user.autostart_add": (APPROVE, {"app": _APP_P}),
     "user.autostart_remove": (APPROVE, {"app": _APP_P}),
@@ -372,6 +375,16 @@ class Butler:
 
     def history(self, n: int = 20) -> list[dict]:
         return self._records()[-n:] if n > 0 else []
+
+    def app_name(self, app: str) -> str:
+        """Shown name of an installed app (Rejected if it is not installed)."""
+        return self._app(app)["name"]
+
+    def log_problem(self, what: str, error: str) -> None:
+        """A front-end problem the owner should find later (`tuxbutler butler-log`), e.g. an
+        approval card that could not be shown. Never undoable: no "old" in the record."""
+        self._log({"action": "app.problem", "status": "error", "summary": what[:300],
+                   "error": error[:500]})
 
     def last_change(self) -> dict | None:
         """The newest logged change that has not been undone yet."""
@@ -831,6 +844,52 @@ class Butler:
                 continue
             out.append(line)
         self._write_file((".config",), "mimeapps.list", "\n".join(out) + "\n")
+
+    def _c_default_browser_set(self, a):
+        app = self._app(a["app"])
+        a["app"] = app["id"]
+        return Request("", a, APPROVE, f"Make {app['name']} ({app['id']}) the default web browser "
+                                       "(http and https links, HTML files)")
+
+    def _r_default_browser_set(self, req):
+        app, prev = req.args["app"], {}
+        for mime in BROWSER_TYPES:
+            prev[mime] = self._user_default(mime)
+        done = []
+        try:
+            for mime in BROWSER_TYPES:
+                self._cmd("xdg-mime", "default", app, mime)
+                done.append(mime)
+        except Failed:
+            # No half browser switch left behind: put back what was changed so far.
+            for mime in done:
+                try:
+                    self._set_user_default(mime, prev[mime])
+                except (Rejected, Failed, OSError):
+                    pass
+            raise
+        types = {}
+        for mime in BROWSER_TYPES:
+            try:
+                now = self._user_default(mime)
+            except (Rejected, OSError):
+                now = None
+            types[mime] = {"prev": prev[mime], "set": now}
+        return f"done: {app} is the default web browser", {"types": types}
+
+    def _u_default_browser_set(self, args, old):
+        types = old["types"]
+        if set(types) != set(BROWSER_TYPES):
+            raise Failed("stored browser record is not complete; left alone")
+        # All or nothing: if the owner changed any of the three since, touch none.
+        for mime in BROWSER_TYPES:
+            if types[mime]["set"] is None:
+                raise Failed("tuxbutler's entry was not found in mimeapps.list; left alone")
+            if self._user_default(mime) != types[mime]["set"]:
+                raise Failed(f"the default app for {mime} was changed after tuxbutler set it; "
+                             "left alone")
+        for mime in BROWSER_TYPES:
+            self._set_user_default(mime, types[mime]["prev"])
 
     # --- U2: autostart -------------------------------------------------------------------
     _AUTOSTART = (".config", "autostart")

@@ -6,6 +6,7 @@ No GUI imports here: the app's pure helpers live here so they are testable witho
 from __future__ import annotations
 
 import json
+import os
 import re
 import unicodedata
 from html import escape
@@ -135,9 +136,21 @@ def audit_line(r: dict) -> str:
     return f"{str(r.get('ts', ''))[:19]}  {r.get('status', ''):9} {r.get('action', '')} {args}".rstrip()
 
 
+_NOW = re.compile(r" \(now (.*)\)$", re.S)
+
+
+def butler_summary(r: dict) -> str:
+    """The summary of an owner-log record. A setting's summary is the approval question,
+    asked while the old value was current ("(now X)"); in the log X is the value before."""
+    text = str(r.get("summary") or "")
+    if text.startswith(("Set ", "Reset ")):
+        text = _NOW.sub(r" (before: \1)", text)
+    return text
+
+
 def butler_line(r: dict) -> str:
     """One owner-log record, as `tuxbutler butler-log` prints it."""
-    line = f"{str(r.get('ts', ''))[:19]}  {r.get('status', ''):7} {r.get('action', ''):22} {r.get('summary') or ''}"
+    line = f"{str(r.get('ts', ''))[:19]}  {r.get('status', ''):7} {r.get('action', ''):22} {butler_summary(r)}"
     if r.get("error"):
         line += f"  ({r['error']})"
     return line.rstrip()
@@ -153,3 +166,95 @@ def link_markup(text: str) -> str:
         pos = m.end()
     out.append(escape(text[pos:], quote=False))
     return "".join(out)
+
+
+# --- desktop app: text size (owner's config) ----------------------------------------------
+FONT_SCALE_DEFAULT, FONT_SCALE_MIN, FONT_SCALE_MAX, FONT_SCALE_STEP = 100, 70, 200, 10
+
+
+def app_config_path(env=os.environ) -> str:
+    """~/.config/tuxbutler/app.json (XDG_CONFIG_HOME if absolute)."""
+    base = env.get("XDG_CONFIG_HOME", "")
+    base = base if base.startswith("/") else os.path.join(os.path.expanduser("~"), ".config")
+    return os.path.join(base, "tuxbutler", "app.json")
+
+
+def clamp_font_scale(value) -> int:
+    """Percent of the normal text size, in steps, within the limits; anything odd -> 100."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return FONT_SCALE_DEFAULT
+    value = int(round(value / FONT_SCALE_STEP) * FONT_SCALE_STEP)
+    return max(FONT_SCALE_MIN, min(FONT_SCALE_MAX, value))
+
+
+def next_font_scale(current: int, step: int) -> int:
+    """step +1 larger, -1 smaller, 0 back to normal."""
+    if step == 0:
+        return FONT_SCALE_DEFAULT
+    return clamp_font_scale(current + step * FONT_SCALE_STEP)
+
+
+def _read_app_config(path: str) -> dict:
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        return {}
+    with open(fd, encoding="utf-8", errors="replace") as f:
+        try:
+            data = json.loads(f.read(64 * 1024))
+        except ValueError:
+            return {}
+    return data if isinstance(data, dict) else {}
+
+
+def load_font_scale(path: str | None = None) -> int:
+    return clamp_font_scale(_read_app_config(path or app_config_path()).get("font_scale",
+                                                                            FONT_SCALE_DEFAULT))
+
+
+def save_font_scale(scale: int, path: str | None = None) -> None:
+    """Kept with the app's other settings; atomic, owner-only. Raises OSError."""
+    path = path or app_config_path()
+    data = _read_app_config(path)
+    data["font_scale"] = clamp_font_scale(scale)
+    d = os.path.dirname(path)
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    tmp = f"{path}.{os.getpid()}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    with open(fd, "w", encoding="utf-8") as f:
+        json.dump(data, f, sort_keys=True)
+        f.write("\n")
+    os.replace(tmp, path)
+
+
+def font_css(scale: int) -> str:
+    """CSS for the window's text size; children inherit it, relative sizes (captions,
+    headings) scale along."""
+    return f"window.tb-window {{ font-size: {clamp_font_scale(scale)}%; }}"
+
+
+# --- desktop app: optional runtime statistics (TUXBUTLER_APP_STATS=1) ---------------------
+STATS_ENV = "TUXBUTLER_APP_STATS"
+STATS_EVERY = 25  # messages
+STATS_SECONDS = 60
+
+
+def stats_enabled(env=os.environ) -> bool:
+    return env.get(STATS_ENV) == "1"
+
+
+def rss_bytes(statm: str = "/proc/self/statm") -> int | None:
+    """Resident set size of this process from /proc/self/statm (second field, in pages)."""
+    try:
+        with open(statm, encoding="ascii") as f:
+            fields = f.read(200).split()
+        return int(fields[1]) * os.sysconf("SC_PAGE_SIZE")
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def stats_line(messages: int, widgets: int, rss: int | None, last_ms: float | None) -> str:
+    mib = f"{rss / 1048576:.1f} MiB" if rss is not None else "unknown"
+    last = f"{last_ms:.1f} ms" if last_ms is not None else "none yet"
+    return (f"tuxbutler-app stats: messages={messages} widgets={widgets} rss={mib} "
+            f"last_append_scroll={last}")

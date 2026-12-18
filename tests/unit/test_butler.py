@@ -359,6 +359,88 @@ def test_default_app_undo_without_previous_default(b, desk, home):
     assert "[Added Associations]\nx-scheme-handler/https=firefox.desktop" in text
 
 
+# --- default browser: one approval, one undo entry ------------------------------------------------
+BROWSER = ("x-scheme-handler/http", "x-scheme-handler/https", "text/html")
+
+
+def test_default_browser_set_is_one_request_and_one_undo_entry(b, desk, home):
+    f = home / ".config/mimeapps.list"
+    f.write_text("[Default Applications]\nx-scheme-handler/http=signal.desktop\ntext/plain=gedit.desktop\n")
+    before = f.read_text()
+    req = b.classify("user.default_browser_set", {"app": "firefox"})
+    assert req.tier == "approve" and "Firefox" in req.summary and "default web browser" in req.summary
+    assert b.run(req)["status"] == "ok"
+    assert all(desk.user_mime()[m] == "firefox.desktop" for m in BROWSER)
+    changes = [r for r in b.history() if r.get("status") == "ok"]
+    assert len(changes) == 1 and changes[0]["action"] == "user.default_browser_set"
+    assert changes[0]["old"]["types"]["x-scheme-handler/http"] == {"prev": "signal.desktop",
+                                                                   "set": "firefox.desktop"}
+    assert changes[0]["old"]["types"]["text/html"]["prev"] is None
+    assert b.undo_last()["status"] == "ok"
+    # all three back in one step: the owner's own http entry again, the others gone
+    assert desk.user_mime() == {"x-scheme-handler/http": "signal.desktop", "text/plain": "gedit.desktop"}
+    assert sorted(f.read_text().splitlines()) == sorted(before.splitlines())
+    assert b.last_change() is None
+
+
+def test_default_browser_undo_leaves_everything_if_the_owner_changed_one(b, desk, home):
+    ok(b, "user.default_browser_set", app="firefox")
+    desk.write_user_mime("text/html", "signal.desktop")
+    assert b.undo_last()["status"] == "failed"
+    assert desk.user_mime()["x-scheme-handler/https"] == "firefox.desktop"  # untouched
+    assert desk.user_mime()["text/html"] == "signal.desktop"
+
+
+def test_default_browser_half_switch_is_rolled_back(b, desk, home):
+    (home / ".config/mimeapps.list").write_text("[Default Applications]\nx-scheme-handler/http=signal.desktop\n")
+    real = desk.run
+
+    def flaky(argv, timeout):
+        if argv[:2] == ["xdg-mime", "default"] and argv[3] == "text/html":
+            return StepResult(1, "xdg-mime: cannot write")
+        return real(argv, timeout)
+    desk.run = flaky
+    res = b.run(b.classify("user.default_browser_set", {"app": "firefox"}))
+    assert res["status"] == "failed"
+    assert desk.user_mime() == {"x-scheme-handler/http": "signal.desktop"}
+    assert b.last_change() is None
+
+
+def test_default_browser_is_an_agent_tool_that_asks_first():
+    t = {x["name"]: x for x in tools.tool_list()}["user_default_browser_set"]
+    assert tools.action_for("user_default_browser_set") == "user.default_browser_set"
+    assert t["inputSchema"]["required"] == ["app"] and "Asks the owner first" in t["description"]
+
+
+def test_default_browser_needs_an_installed_app(b):
+    assert "not an installed app" in rejected(b, "user.default_browser_set", app="vim")
+    rejected(b, "user.default_browser_set", app="../x")
+
+
+def test_default_app_set_is_unchanged_by_the_browser_action(b, desk, home):
+    ok(b, "user.default_app_set", mime="x-scheme-handler/https", app="firefox")
+    assert desk.user_mime() == {"x-scheme-handler/https": "firefox.desktop"}
+
+
+# --- butler-log wording ---------------------------------------------------------------------------
+def test_butler_log_labels_the_old_setting_value_before(b, desk, capsys):
+    from tuxbutler import cli
+    from tuxbutler.display import butler_line
+    ok(b, "user.setting_set", schema=IFACE, key="color-scheme", value="'prefer-dark'")
+    ok(b, "user.setting_reset", schema=IFACE, key="color-scheme")
+    b.undo_last()
+    assert cli.cmd_butler_log(b, type("A", (), {"n": 20, "json": False})()) == 0
+    out = capsys.readouterr().out
+    assert "(now " not in out
+    assert f"Set {IFACE} color-scheme to 'prefer-dark' (before: 'default')" in out
+    assert f"Reset {IFACE} color-scheme to its default (before: 'prefer-dark')" in out
+    lines = [butler_line(r) for r in b.history()]
+    assert all("(now " not in ln for ln in lines) and sum("(before: " in ln for ln in lines) == 3
+    # the approval question itself still says "now": then it is the current value
+    assert "(now " in b.classify("user.setting_set", {"schema": IFACE, "key": "color-scheme",
+                                                      "value": "'default'"}).summary
+
+
 # --- autostart ----------------------------------------------------------------------------------
 def test_autostart_add_copies_verbatim_and_undo(b, home, tmp_path):
     req = b.classify("user.autostart_add", {"app": "firefox"})

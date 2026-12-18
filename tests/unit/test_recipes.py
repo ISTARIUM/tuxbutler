@@ -453,7 +453,7 @@ def test_apt_source_refused(kw, why):
 
 @pytest.mark.parametrize("name", ["../x", "Test", "", "a" * 41, None, "x/y"])
 def test_recipe_name_is_checked(name, rdir):
-    with pytest.raises(recipes.RecipeError, match="recipe name|no recipe"):
+    with pytest.raises(recipes.RecipeError, match="Rezeptname|kein Rezept"):
         recipes.load(name, str(rdir))
 
 
@@ -462,7 +462,7 @@ def test_only_the_recipe_directory_is_read(rdir, tmp_path):
     os.symlink(tmp_path / "fremd.toml", rdir / "link.toml")
     with pytest.raises(recipes.RecipeError, match="not readable"):
         recipes.load("link", str(rdir))
-    with pytest.raises(recipes.RecipeError, match="no recipe"):
+    with pytest.raises(recipes.RecipeError, match="kein Rezept"):
         recipes.load("fremd", str(rdir))
 
 
@@ -470,10 +470,24 @@ def test_options_only_listed_values(rdir):
     r = recipes.load("test", str(rdir))
     assert recipes.resolve_options(r, {}) == {"quelle": "ja"}
     assert recipes.resolve_options(r, {"quelle": "nein"}) == {"quelle": "nein"}
-    with pytest.raises(recipes.RecipeError, match="must be one of"):
+    with pytest.raises(recipes.RecipeError, match="nicht möglich; möglich: ja, nein"):
         recipes.resolve_options(r, {"quelle": "vielleicht"})
-    with pytest.raises(recipes.RecipeError, match="unknown option"):
+    with pytest.raises(recipes.RecipeError, match="unbekannte Option: farbe"):
         recipes.resolve_options(r, {"farbe": "rot"})
+
+
+def test_option_errors_are_german_like_the_plan(rdir):
+    r = recipes.load("test", str(rdir))
+    msgs = []
+    for given in ({"quelle": "vielleicht"}, {"farbe": "rot", "zahl": "1"}, ["quelle=ja"]):
+        with pytest.raises(recipes.RecipeError) as e:
+            recipes.resolve_options(r, given)
+        msgs.append(str(e.value))
+    assert msgs[0] == "Option quelle: vielleicht ist nicht möglich; möglich: ja, nein"
+    assert msgs[1] == "unbekannte Optionen: farbe, zahl (dieses Rezept kennt: quelle)"
+    assert msgs[2] == "Optionen müssen als name=wert angegeben werden"
+    for m in msgs:
+        assert not any(w in m for w in ("must", "unknown", "option(s)"))
 
 
 # --- helpers ----------------------------------------------------------------------------------
@@ -1591,3 +1605,289 @@ def test_root_reads_only_root_owned_unwritable_recipes(rdir, monkeypatch):
 def test_non_root_reads_recipes_without_the_owner_check(rdir):
     os.chmod(rdir / "test.toml", 0o666)
     assert os.geteuid() != 0 and recipes.load("test", str(rdir)).title == "Testrezept"
+
+
+# --- a6: abort, summary, conditional hints, owner steps in German ---------------------------
+
+def test_client_gone_stops_before_the_next_step_and_resumes(env, audit):
+    ends = []
+
+    async def emit(ev):
+        if ev.get("phase") == "end":
+            ends.append(ev["step"])
+    gone = lambda: "office" in ends  # noqa: E731 - the owner pressed Ctrl-C during "office"
+    p = env.plan()["plan"]
+    res = run(env.broker.recipe_run(OWNER, "test", {}, p["plan_hash"], START, emit, gone))
+    assert res["status"] == "aborted" and "error" not in res
+    assert [r["step"] for r in res["results"]] == ["paketlisten", "office"]
+    assert not os.path.exists(env.host.path(SOURCES))  # the next step never started
+    last = audit.tail(1)[0]
+    assert last["action"] == "recipe.run" and last["status"] == "aborted"
+    assert last["reason"] == "owner client disconnected"
+    assert not any(r["status"] == "error" for r in audit.tail(50))
+    # Resume: the next run re-plans from the real state; "office" is done now.
+    states_now = states(env.plan()["plan"])
+    assert states_now["office"] == recipes.DONE and states_now["quelle"] == recipes.OPEN
+    assert env.go()["status"] == "ok"
+
+
+def test_broken_pipe_on_emit_ends_as_aborted_not_internal_error(env, audit):
+    seen = []
+
+    async def emit(ev):
+        seen.append(ev)
+        if len(seen) > 3:  # gone at "office: start": writing to it fails from then on
+            raise BrokenPipeError(32, "Broken pipe")
+    p = env.plan()["plan"]
+    res = run(env.broker.recipe_run(OWNER, "test", {}, p["plan_hash"], START, emit))
+    assert res["status"] == "aborted"
+    assert [r["step"] for r in res["results"]] == ["paketlisten", "office"]  # office finished
+    assert audit.tail(1)[0]["status"] == "aborted"
+
+
+def test_gone_during_the_password_prompt_runs_nothing(env, audit):
+    p = env.plan()["plan"]
+    res = run(env.broker.recipe_run(OWNER, "test", {}, p["plan_hash"], START, env.emit, lambda: True))
+    assert res == {"status": "aborted", "request": res["request"], "results": []}
+    assert env.snap.taken == [] and env.runner.calls == []
+    assert audit.tail(1)[0]["status"] == "aborted"
+
+
+def test_closing_the_approve_socket_mid_step_aborts_cleanly(tmp_path, system, host, rdir):
+    """The real path: the CLI process dies (Ctrl-C) while a step runs. The step finishes,
+    the next one never starts, the audit says aborted."""
+    import socket as socketmod
+    import threading
+    import time as timemod
+
+    from tuxbutler.protocol import encode
+    release, started = threading.Event(), threading.Event()
+
+    class Blocking(SystemRunner):
+        def run(self, argv, timeout):
+            if argv[:2] == ("apt-get", "update") and not started.is_set():
+                started.set()
+                release.wait(10)  # the running step outlives the client
+            return super().run(argv, timeout)
+
+    class Me(FakePolicy):
+        def may_approve(self, peer):
+            return peer.uid == os.getuid()
+
+    audit_log = AuditLog(str(tmp_path / "audit"))
+    runner = Blocking(system, host)
+
+    async def scenario():
+        broker = Broker(audit_log, Me(990, APPROVER_GID), runner=runner, authorizer=FakeAuth(),
+                        elevated_snapshotter=FakeSnap(), recipe_host=host, recipe_dir=str(rdir))
+        plan = (await broker.recipe_plan(OWNER, "test", {}))["plan"]
+        servers = await start_servers(broker, str(tmp_path))
+
+        def flow():
+            s = socketmod.socket(socketmod.AF_UNIX)
+            s.connect(str(tmp_path / "approve.sock"))
+            s.sendall(encode({"id": 1, "type": "recipe_run", "name": "test", "options": {},
+                              "plan_hash": plan["plan_hash"]}))
+            started.wait(5)
+            s.close()  # Ctrl-C: the process and its socket are gone
+            timemod.sleep(0.2)
+            release.set()
+            for _ in range(100):
+                recs = [r for r in audit_log.tail(50) if r["action"] == "recipe.run"]
+                if recs and recs[-1]["status"] not in ("pending", "approved"):
+                    return recs[-1]
+                timemod.sleep(0.05)
+            return None
+        try:
+            return await asyncio.to_thread(flow)
+        finally:
+            for srv in servers:
+                srv.close()
+    last = asyncio.run(scenario())
+    assert last is not None and last["status"] == "aborted", last
+    names = [c[-1] for c in runner.calls if "install" in c]
+    assert names == []  # "office" never started after the client left
+
+
+def test_obs_mok_hint_names_the_bitlocker_recovery_key():
+    s = {x["id"]: x for x in recipes.load("obs-studio").steps}
+    text = s["kamera-laden"]["mensch"]
+    assert "BitLocker-Wiederherstellungsschlüssel bereit" in text and "Dual-Boot" in text
+    assert text.index("BitLocker") < text.index("1. Im Terminal")  # before the key is enrolled
+
+
+def test_obs_logout_hint_only_after_a_fresh_flathub_install():
+    s = {x["id"]: x for x in recipes.load("obs-studio").steps}
+    assert s["abmelden"]["nur_wenn_neu"] == ["obs", "edge-flathub"]
+
+
+@pytest.mark.parametrize("extra, why", [
+    ('nur_wenn_neu = ["gibtsnicht"]\n', "no earlier paket step"),
+    ('nur_wenn_neu = ["f"]\n', "no earlier paket step"),  # a datei step, not a package
+    ('nur_wenn_neu = []\n', "at least one"),
+])
+def test_conditional_hint_names_earlier_package_steps_only(extra, why):
+    data = one(GOOD_FILE) + (b'[[schritt]]\nid = "h"\ntyp = "hinweis"\ntitel = "x"\ntext = "t"\n'
+                             + extra.encode())
+    with pytest.raises(recipes.RecipeError, match=why):
+        recipes.parse("x", data)
+
+
+def test_plan_carries_hint_texts_and_conditions(env, rdir):
+    (rdir / "test.toml").write_text(TEST_RECIPE.replace('text = "Am Ende: fertig."',
+                                                        'text = "Am Ende: fertig."\nnur_wenn_neu = ["gimp"]'))
+    p = env.plan()["plan"]
+    tip = [s for s in p["steps"] if s["id"] == "tipp"][0]
+    assert tip["text"] == "Am Ende: fertig." and tip["nur_wenn_neu"] == ["gimp"]
+    assert p["hints"] == ["Am Ende: fertig."]
+
+
+class EventClient(FakeClient):
+    """Plays the given events during recipe_run and answers with run_result."""
+
+    def __init__(self, plan, events=(), run_result=None, interrupt=False):
+        super().__init__(plan, run_result)
+        self.events, self.interrupt = list(events), interrupt
+
+    def request(self, type, on_event=None, **payload):
+        if type == "recipe_run":
+            self.sent.append((type, payload))
+            for ev in self.events:
+                on_event(ev)
+            if self.interrupt:
+                raise KeyboardInterrupt
+            return {"type": "result", **self.run_result}
+        return super().request(type, on_event, **payload)
+
+
+def _end(step, status="ok", **kw):
+    return {"event": "recipe_step", "phase": "end", "step": step, "status": status, **kw}
+
+
+def _no_owner_steps(plan):
+    return dict(plan, steps=[s for s in plan["steps"] if s["state"] != "owner"])
+
+
+def test_cli_ctrl_c_at_the_question_exits_130_without_traceback(monkeypatch, capsys, cli_plan):
+    def interrupted(q=""):
+        raise KeyboardInterrupt
+    monkeypatch.setattr(cli, "_connect", lambda path: FakeClient(cli_plan))
+    monkeypatch.setattr("builtins.input", interrupted)
+    assert cli.main(["rezept", "test"]) == 130
+    err = capsys.readouterr().err
+    assert "Abgebrochen. Nichts geändert." in err and "Traceback" not in err
+
+
+def test_cli_ctrl_c_during_the_run_exits_130_and_says_what_happens(monkeypatch, capsys, cli_plan):
+    c = EventClient(cli_plan, [{"event": "recipe_auth"}], interrupt=True)
+    code, _ = _cli(monkeypatch, c, "test", answers=["j"])
+    err = capsys.readouterr().err
+    assert code == 130 and "Traceback" not in err
+    assert "Abgebrochen" in err and "laufender Schritt wird noch fertig" in err
+
+
+def test_cli_clean_run_ends_with_alles_erledigt(monkeypatch, capsys, cli_plan):
+    c = EventClient(_no_owner_steps(cli_plan), [_end("conf")],
+                    run_result={"status": "ok", "results": [{"step": "conf", "status": "ok"}]})
+    code, _ = _cli(monkeypatch, c, "test", answers=["j"])
+    out = capsys.readouterr().out
+    assert code == 0 and out.rstrip().endswith("Alles erledigt.")
+
+
+def test_cli_failed_run_does_not_say_alles_erledigt(monkeypatch, capsys, cli_plan):
+    c = EventClient(_no_owner_steps(cli_plan), [_end("modul", "failed")],
+                    run_result={"status": "failed", "results": []})
+    code, _ = _cli(monkeypatch, c, "test", answers=["j"])
+    out = capsys.readouterr().out
+    assert code == 1 and "Alles erledigt." not in out and "Nicht alles hat geklappt" in out
+
+
+def test_cli_nothing_open_also_ends_with_alles_erledigt(monkeypatch, capsys, cli_plan):
+    plan = dict(_no_owner_steps(cli_plan), needs_password=False)
+    code, asked = _cli(monkeypatch, FakeClient(plan), "test")
+    out = capsys.readouterr().out
+    assert code == 0 and asked == [] and out.rstrip().endswith("Alles erledigt.")
+
+
+def test_cli_repeats_the_secure_boot_handoff_in_the_summary(monkeypatch, capsys, cli_plan):
+    hand = "Schlüssel bestätigen (MOK). BitLocker-Wiederherstellungsschlüssel bereithalten."
+    c = EventClient(_no_owner_steps(cli_plan), [_end("modul", "failed", handoff=hand)],
+                    run_result={"status": "failed", "results": []})
+    _cli(monkeypatch, c, "test", answers=["j"])
+    out = capsys.readouterr().out
+    assert out.count(hand) == 2
+    tail = out[out.index("Am Ende: fertig."):]  # after the recipe's own hints
+    assert "Noch offen, das machst du selbst:" in tail and hand in tail
+
+
+def _conditional(plan, cond):
+    steps = [dict(s, nur_wenn_neu=cond) if s["id"] == "tipp" else s for s in plan["steps"]]
+    return dict(_no_owner_steps(dict(plan, steps=steps)))
+
+
+@pytest.mark.parametrize("results, shown", [
+    ([{"step": "gimp", "status": "ok"}], True),       # installed in this run
+    ([{"step": "conf", "status": "ok"}], False),      # rerun: gimp was there already
+    ([{"step": "gimp", "status": "failed"}], False),  # not installed
+])
+def test_cli_logout_hint_only_after_a_fresh_install(monkeypatch, capsys, cli_plan, results, shown):
+    c = EventClient(_conditional(cli_plan, ["gimp"]), [],
+                    run_result={"status": "ok", "results": results})
+    _cli(monkeypatch, c, "test", answers=["j"])
+    assert ("Am Ende: fertig." in capsys.readouterr().out) == shown
+
+
+def test_cli_logout_hint_not_shown_when_nothing_was_open(monkeypatch, capsys, cli_plan):
+    plan = dict(_conditional(cli_plan, ["gimp"]), needs_password=False)
+    _cli(monkeypatch, FakeClient(plan), "test")
+    assert "Am Ende: fertig." not in capsys.readouterr().out
+
+
+def test_cli_dry_run_still_lists_conditional_hints(monkeypatch, capsys, cli_plan):
+    _cli(monkeypatch, FakeClient(_conditional(cli_plan, ["gimp"])), "test", "--trockenlauf")
+    assert "Am Ende: fertig." in capsys.readouterr().out
+
+
+def test_cli_option_error_from_the_broker_is_german(monkeypatch, capsys, env, rdir):
+    res = env.plan({"quelle": "vielleicht"})
+
+    class Refusing(FakeClient):
+        def request(self, type, on_event=None, **payload):
+            return {"type": "result", **res}
+    code, _ = _cli(monkeypatch, Refusing({}), "test", "--option", "quelle=vielleicht")
+    err = capsys.readouterr().err
+    assert code == 1 and err.startswith("Fehler: Option quelle: vielleicht ist nicht möglich")
+
+
+@pytest.fixture
+def owner_butler(tmp_path, monkeypatch):
+    """A butler in a pretend account where GIMP and Edge are installed."""
+    from tuxbutler import butler as bt
+    apps = tmp_path / "share"
+    (apps / "applications").mkdir(parents=True)
+    for did, name in (("org.gimp.GIMP", "GIMP"), ("microsoft-edge", "Microsoft Edge")):
+        (apps / "applications" / f"{did}.desktop").write_text(
+            f"[Desktop Entry]\nType=Application\nName={name}\nExec={did}\n")
+    home = tmp_path / "owner"
+    (home / ".config").mkdir(parents=True)
+    made = bt.Butler(home=str(home), data_dirs=[str(apps)])
+    monkeypatch.setattr(bt, "Butler", lambda: made)
+    return made
+
+
+def test_cli_owner_questions_are_german(monkeypatch, capsys, cli_plan, owner_butler):
+    plan = dict(cli_plan, needs_password=False)
+    code, asked = _cli(monkeypatch, FakeClient(plan), "test", answers=["j"])
+    out = capsys.readouterr().out
+    assert asked == ["GIMP beim Anmelden starten (org.gimp.GIMP.desktop in den Autostart-Ordner "
+                     "kopieren)? [j/N] "]
+    assert "at login" not in out and "Erledigt." in out and "done:" not in out
+    assert owner_butler.history()[-1]["action"] == "user.autostart_add"
+
+
+def test_cli_failed_owner_step_is_no_clean_run(monkeypatch, capsys, cli_plan, owner_butler):
+    monkeypatch.setattr(owner_butler, "run", lambda req: {"status": "failed", "error": "kaputt"})
+    code, _ = _cli(monkeypatch, FakeClient(dict(cli_plan, needs_password=False)), "test",
+                   answers=["j"])
+    out = capsys.readouterr().out
+    assert code == 1 and "Fehler: kaputt" in out and "Alles erledigt." not in out
