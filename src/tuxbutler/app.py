@@ -74,7 +74,7 @@ def _mono_view(text: str, max_height: int | None = 240) -> Gtk.ScrolledWindow:
     view.get_buffer().set_text(text.rstrip("\n"))
     sw = Gtk.ScrolledWindow(propagate_natural_height=True, hscrollbar_policy=Gtk.PolicyType.NEVER)
     if max_height is None:
-        sw.set_vscrollbar_policy(Gtk.PolicyType.NEVER)
+        sw.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.NEVER)
     else:
         sw.set_max_content_height(max_height)
     sw.set_child(view)

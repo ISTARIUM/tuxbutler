@@ -678,6 +678,37 @@ def test_app_imports_when_gtk_is_there():
     assert app.APP_ID == "eu.istarium.tuxbutler"
 
 
+def test_app_calls_only_gtk_methods_that_exist():
+    """Without a display the import test skips; this one only needs gi, so a GTK 3 name
+    like ScrolledWindow.set_vscrollbar_policy fails here, not on the owner's approval card."""
+    import ast
+    import pathlib
+    import warnings
+    gi = pytest.importorskip("gi")
+    try:
+        gi.require_version("Gtk", "4.0")
+        gi.require_version("Adw", "1")
+        from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango
+    except (ImportError, ValueError) as e:
+        pytest.skip(f"GTK 4/libadwaita missing: {e}")
+    known = set()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        for mod in (Gtk, Adw, Gdk, Gio, GLib, Pango):
+            for name in dir(mod):
+                obj = getattr(mod, name, None)
+                if isinstance(obj, type):
+                    known.update(dir(obj))
+    import tuxbutler
+    tree = ast.parse((pathlib.Path(tuxbutler.__file__).parent / "app.py").read_text())
+    own = {n.name for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)}
+    unknown = sorted({c.func.attr for c in ast.walk(tree)
+                      if isinstance(c, ast.Call) and isinstance(c.func, ast.Attribute)
+                      and c.func.attr.startswith(("set_", "get_"))
+                      and c.func.attr not in known and c.func.attr not in own})
+    assert unknown == []
+
+
 def test_only_the_app_imports_gi():
     import pathlib
     import tuxbutler
