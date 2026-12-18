@@ -249,6 +249,7 @@ class Window(Adw.ApplicationWindow):
         self.scroller.set_child(clamp)
         # Follow new output while the owner is at the bottom; stay put while they read above.
         self._stick = True
+        self._bottom_queued = False
         adj = self.scroller.get_vadjustment()
         adj.connect("changed", self._keep_bottom)
         adj.connect("value-changed", self._track_bottom)
@@ -290,10 +291,22 @@ class Window(Adw.ApplicationWindow):
 
     # --- chat list --------------------------------------------------------------------
     def _keep_bottom(self, adj):
+        # "changed" fires mid-allocation: a set_value there is ignored until the next
+        # re-layout (new rows stayed hidden below). Scroll once allocation is done.
+        if self._stick and not self._bottom_queued:
+            self._bottom_queued = True
+            GLib.idle_add(self._scroll_bottom)
+
+    def _scroll_bottom(self):
+        self._bottom_queued = False
         if self._stick:
+            adj = self.scroller.get_vadjustment()
             adj.set_value(adj.get_upper() - adj.get_page_size())
+        return GLib.SOURCE_REMOVE
 
     def _track_bottom(self, adj):
+        if self._bottom_queued:
+            return  # still catching up with new content, not the owner scrolling away
         self._stick = adj.get_value() >= adj.get_upper() - adj.get_page_size() - 24
 
     def _append(self, widget: Gtk.Widget) -> None:
