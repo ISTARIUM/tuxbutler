@@ -332,6 +332,18 @@ def test_elevated_prompt_carries_command_and_reason(socks, monkeypatch):
     assert d[2] == "denied: password not confirmed" and "desktop session" in d[3]
 
 
+def test_missing_password_dialog_is_named(socks, monkeypatch):
+    # Round 4: the "missing" approvals were password dialogs that never showed.
+    monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-0")
+    broker = FakeBroker([ELEVATED], {("approve", "r2"): {
+        "status": "denied", "error": "password not confirmed", "polkit": "pkcheck exit 2"}})
+    chat, approve = socks(broker=broker)
+    ui = Recorder([True])
+    Session(ui, chat, approve).approvals.check()
+    [d] = ui.kinds("decided")
+    assert "no polkit agent" in d[2] and "desktop session" in d[3]
+
+
 def test_approval_answered_later_is_sent_on_its_own_connection(socks):
     broker = FakeBroker([PENDING])
     chat, approve = socks(broker=broker)

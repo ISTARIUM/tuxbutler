@@ -429,7 +429,8 @@ class Broker:
             return {"status": "unknown", "request": rid}  # expired or denied meanwhile
         if not ok:
             res = self._settle(p, peer, "denied", reason="password not confirmed", polkit=detail)
-            return {**res, "error": "password not confirmed"}
+            # The cause goes back too: "no dialog came" and "dialog closed" need different help.
+            return {**res, "error": "password not confirmed", "polkit": detail}
         return self._settle(p, peer, "approved", polkit=detail)
 
     def _settle(self, p: Pending, peer: Peer, status: str, **extra) -> dict:

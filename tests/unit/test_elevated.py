@@ -148,6 +148,7 @@ def test_deny_is_one_click_without_password(make_broker, audit, runner):
 def test_approve_without_password_is_denied(make_broker, audit, runner):
     p, decision, result, auth, snap = _flow(make_broker, auth_ok=False)
     assert decision["status"] == "denied" and decision["error"] == "password not confirmed"
+    assert decision["polkit"] == "pkcheck exit 3"
     assert result["status"] == "denied" and runner.calls == [] and snap.calls == []
     assert auth.calls == [(OWNER.pid, OWNER.uid, 4711)]
     last = records(audit, p["request"])[-1]

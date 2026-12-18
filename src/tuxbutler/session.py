@@ -30,6 +30,13 @@ PASSWORD_WAIT = 150
 # answer with a hint (round 4: it suggested "/exit or Ctrl-C twice").
 EXIT_WORDS = {"/exit", "/quit", "exit", "quit"}
 NO_PROMPT = "no password prompt available: run this from the desktop session"
+# pkcheck's exit codes (man pkcheck) and the broker's own details, said for the owner.
+POLKIT_CAUSES = {
+    "pkcheck exit 1": "password wrong or not allowed",
+    "pkcheck exit 2": "no password dialog came: no polkit agent for this session",
+    "pkcheck exit 3": "password dialog closed",
+    "password prompt timed out": "password dialog not answered within 120 s",
+}
 
 
 class Unavailable(Exception):
@@ -194,7 +201,9 @@ class Approvals:
             return False
         if elevated and res.get("error") == "password not confirmed":
             no_display = not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
-            self.ui.decided(prompt, "denied: password not confirmed", NO_PROMPT if no_display else "")
+            cause = POLKIT_CAUSES.get(res.get("polkit", ""), res.get("polkit", ""))
+            hint = NO_PROMPT if no_display or res.get("polkit") == "pkcheck exit 2" else ""
+            self.ui.decided(prompt, "denied: password not confirmed" + (f" ({cause})" if cause else ""), hint)
             return True
         status = res.get("status", res.get("error"))
         if status == "unknown":
